@@ -1,0 +1,15 @@
+[package]
+name = "lr-bbs"
+version = "0.1.0"
+edition = "2024"
+description = "Base transport for lr-dos BBS servers: WebSocket + Telnet on one TCP port."
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
