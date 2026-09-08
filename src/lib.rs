@@ -13,7 +13,14 @@
 // Session management: each connection gets a tty name (ttyx01 for telnet,
 // ttyW01 for WebSocket). A shared SessionRegistry tracks all active
 // sessions so the BBS can implement WHO / "Quienes conectados".
+//
+// Teleconferences: TeleconfRegistry provides an in-memory ring buffer per
+// channel for instant delivery, plus an append-only file log per channel
+// for persistence and future P2P sync between nodes.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,9 +35,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-// ---------------------------------------------------------------------------
+/// Poll interval for async events (teleconf messages from other sessions).
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Max messages kept in the in-memory ring per channel.
+const RING_SIZE: usize = 200;
+
+// ===========================================================================
 // Session registry — shared state across all connections
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 /// Connection protocol (determines tty prefix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +70,6 @@ pub struct SessionEntry {
 }
 
 /// Shared, thread-safe registry of all active sessions.
-/// Cloned cheaply (Arc inside) and passed to every Bbs session.
 #[derive(Clone)]
 pub struct SessionRegistry {
     inner: Arc<Mutex<SessionList>>,
@@ -80,7 +92,6 @@ impl SessionRegistry {
         }
     }
 
-    /// Register a new session, returning its assigned tty name.
     pub fn register(&self, protocol: Protocol) -> String {
         let mut list = self.inner.lock().unwrap();
         let n = match protocol {
@@ -98,14 +109,12 @@ impl SessionRegistry {
         tty
     }
 
-    /// Remove a session by tty name.
     pub fn unregister(&self, tty: &str) {
         let mut list = self.inner.lock().unwrap();
         list.sessions.retain(|s| s.tty != tty);
         tracing::info!("Unregistered session {}", tty);
     }
 
-    /// Set the username for a session (called when login completes).
     pub fn set_user(&self, tty: &str, user: &str) {
         let mut list = self.inner.lock().unwrap();
         if let Some(s) = list.sessions.iter_mut().find(|s| s.tty == tty) {
@@ -113,86 +122,228 @@ impl SessionRegistry {
         }
     }
 
-    /// List all active sessions (for WHO / "Quienes conectados").
     pub fn list(&self) -> Vec<SessionEntry> {
         self.inner.lock().unwrap().sessions.clone()
     }
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Teleconf registry — in-memory ring + file log per channel
+// ===========================================================================
+
+/// A teleconf message in the ring buffer.
+#[derive(Clone)]
+pub struct TeleconfMessage {
+    pub seq: u64,
+    pub user: String,
+    pub text: String,
+}
+
+/// Shared, thread-safe teleconf state. Cloned cheaply (Arc inside).
+#[derive(Clone)]
+pub struct TeleconfRegistry {
+    inner: Arc<Mutex<TeleconfState>>,
+    data_dir: PathBuf,
+}
+
+struct TeleconfState {
+    channels: HashMap<String, TeleconfChannel>,
+}
+
+struct TeleconfChannel {
+    messages: VecDeque<TeleconfMessage>,
+    next_seq: u64,
+    participants: HashSet<String>,
+}
+
+impl TeleconfChannel {
+    fn new() -> Self {
+        TeleconfChannel {
+            messages: VecDeque::with_capacity(RING_SIZE),
+            next_seq: 0,
+            participants: HashSet::new(),
+        }
+    }
+}
+
+impl TeleconfRegistry {
+    pub fn new(data_dir: PathBuf) -> Self {
+        TeleconfRegistry {
+            inner: Arc::new(Mutex::new(TeleconfState {
+                channels: HashMap::new(),
+            })),
+            data_dir,
+        }
+    }
+
+    /// Join a channel. Returns the seq to start reading from
+    /// (only messages with seq >= this will be seen by the caller).
+    pub fn join(&self, channel: &str, user: &str) -> u64 {
+        let mut state = self.inner.lock().unwrap();
+        let ch = state
+            .channels
+            .entry(channel.to_string())
+            .or_insert_with(TeleconfChannel::new);
+        ch.participants.insert(user.to_string());
+        let start_seq = ch.next_seq;
+        tracing::info!("Teleconf: {} joined channel '{}'", user, channel);
+        start_seq
+    }
+
+    /// Leave a channel.
+    pub fn leave(&self, channel: &str, user: &str) {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(ch) = state.channels.get_mut(channel) {
+            ch.participants.remove(user);
+        }
+        tracing::info!("Teleconf: {} left channel '{}'", user, channel);
+    }
+
+    /// Send a message to a channel. Appends to in-memory ring and file log.
+    pub fn send(&self, channel: &str, user: &str, text: &str) {
+        let mut state = self.inner.lock().unwrap();
+        let ch = state
+            .channels
+            .entry(channel.to_string())
+            .or_insert_with(TeleconfChannel::new);
+        let msg = TeleconfMessage {
+            seq: ch.next_seq,
+            user: user.to_string(),
+            text: text.to_string(),
+        };
+        ch.messages.push_back(msg);
+        if ch.messages.len() > RING_SIZE {
+            ch.messages.pop_front();
+        }
+        ch.next_seq += 1;
+
+        // Best-effort append to file log (for persistence / future P2P sync)
+        let log_path = self.data_dir.join("teleconf").join(format!("{channel}.log"));
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let log_line = format!("{ts}\t{user}\t{text}\n");
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&log_path)
+            .and_then(|mut f| f.write_all(log_line.as_bytes()));
+    }
+
+    /// Poll for new messages since last_seq.
+    pub fn poll(&self, channel: &str, last_seq: u64) -> Vec<TeleconfMessage> {
+        let state = self.inner.lock().unwrap();
+        match state.channels.get(channel) {
+            Some(ch) => ch
+                .messages
+                .iter()
+                .filter(|m| m.seq >= last_seq)
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// List users currently in a channel.
+    pub fn who(&self, channel: &str) -> Vec<String> {
+        let state = self.inner.lock().unwrap();
+        match state.channels.get(channel) {
+            Some(ch) => ch.participants.iter().cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+}
+
+// ===========================================================================
+// BbsContext — everything passed to a Bbs session on creation
+// ===========================================================================
+
+/// Context passed to `Bbs::new()`. Contains shared registries and config
+/// that the BBS state machine needs.
+pub struct BbsContext {
+    pub tty: String,
+    pub registry: SessionRegistry,
+    pub teleconf: TeleconfRegistry,
+    pub data_dir: PathBuf,
+}
+
+// ===========================================================================
 // Bbs trait — what each BBS state machine implements
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 /// Trait a BBS state machine implements. The transport feeds input via
 /// `write`, drains output via `read`, and watches `is_active` to close.
+/// `poll` is called periodically (~100ms) for async events like teleconf.
 pub trait Bbs: Send + 'static {
-    /// Phone numbers advertised at `/numbers`.
     const NUMBERS: &'static [&'static str];
-    /// Default TCP port if `--port` / `BBS_PORT` is not given.
     const DEFAULT_PORT: u16;
-    /// Human-readable name shown in `/numbers`.
     fn name() -> &'static str;
-    /// Create a new session with the assigned tty name and shared registry.
-    /// Implementations enqueue the banner here (the tty name is available
-    /// for display, e.g. "CompuService - ttyx01 - Nodo CS1").
-    fn new(tty: String, registry: SessionRegistry) -> Self;
-    /// Feed raw client bytes into the state machine. Input is pre-normalized
-    /// by the transport: \r\n → \n, bare \r → \n.
+    fn new(ctx: BbsContext) -> Self;
     fn write(&mut self, data: &[u8]);
-    /// Drain pending output bytes to send to the client.
     fn read(&mut self) -> Vec<u8>;
-    /// Whether the session is still active (false → close the connection).
     fn is_active(&self) -> bool;
+    /// Called periodically for async events (teleconf messages, etc.).
+    /// Default: do nothing.
+    fn poll(&mut self) {}
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // CLI
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 #[derive(Parser)]
 struct Cli {
-    /// Port to listen on (defaults to the BBS's DEFAULT_PORT).
     #[arg(long, env = "BBS_PORT")]
     port: Option<u16>,
 
-    /// Seconds to wait for HTTP request bytes before classifying the
-    /// connection as Telnet. HTTP clients send immediately; telnet clients
-    /// either send IAC/keystrokes or wait for the banner.
     #[arg(long, default_value = "1", env = "BBS_PROBE_TIMEOUT_SECS")]
     probe_timeout_secs: u64,
+
+    /// Data directory for persistent storage (teleconf logs, mail, etc.)
+    #[arg(long, default_value = "/data", env = "BBS_DATA_DIR")]
+    data_dir: String,
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // Entry points
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
-/// Entry point for a BBS binary. Parses CLI/env, sets up tracing, and runs
-/// the server. Each BBS crate's `main()` is just `lr_bbs::main::<MyBbs>()`.
 pub fn main<B: Bbs>() {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     let port = cli.port.unwrap_or(B::DEFAULT_PORT);
     let probe_timeout = Duration::from_secs(cli.probe_timeout_secs);
+    let data_dir = PathBuf::from(cli.data_dir);
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-    runtime.block_on(async move { run::<B>(port, probe_timeout).await });
+    runtime.block_on(async move { run::<B>(port, probe_timeout, data_dir).await });
 }
 
-/// Run the BBS server until interrupted.
-pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration) {
+pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) {
     let addr = format!("0.0.0.0:{port}");
     let listener = TcpListener::bind(&addr).await.unwrap();
     tracing::info!("{} BBS server listening on {}", B::name(), addr);
 
+    // Create data directories
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(data_dir.join("teleconf"));
+
     let registry = SessionRegistry::new();
+    let teleconf = TeleconfRegistry::new(data_dir.clone());
+
+    let ws_state = WsState {
+        registry: registry.clone(),
+        teleconf: teleconf.clone(),
+        data_dir: data_dir.clone(),
+    };
 
     let app = Router::new()
         .route("/ws", get(ws_handler::<B>))
         .route("/health", get(health_handler))
         .route("/numbers", get(numbers_handler::<B>))
-        .with_state(registry.clone());
+        .with_state(ws_state);
 
-    // HTTP connections are fed to axum via a custom Listener.
     let (http_tx, http_rx) = mpsc::channel::<(TcpStream, std::net::SocketAddr)>(128);
     let local_addr: std::net::SocketAddr = addr.parse().unwrap();
     tokio::spawn(async move {
@@ -206,7 +357,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration) {
     });
 
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
             Err(e) => {
                 tracing::warn!("accept error: {e}");
@@ -216,25 +367,24 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration) {
 
         let tx = http_tx.clone();
         let reg = registry.clone();
+        let tel = teleconf.clone();
+        let dd = data_dir.clone();
         tokio::spawn(async move {
-            // Peek with a short timeout: HTTP clients send immediately; telnet
-            // clients either send IAC/keystrokes or wait for a banner.
             let mut peek_buf = [0u8; 16];
             let is_http = match timeout(probe_timeout, stream.peek(&mut peek_buf)).await {
                 Ok(Ok(n)) if n > 0 => looks_like_http(&peek_buf[..n]),
-                _ => false, // timeout or error → telnet
+                _ => false,
             };
 
             if is_http {
-                let _ = tx.send((stream, _peer)).await;
+                let _ = tx.send((stream, peer)).await;
             } else {
-                handle_telnet::<B>(stream, reg).await;
+                handle_telnet::<B>(stream, reg, tel, dd).await;
             }
         });
     }
 }
 
-/// Check if the first bytes look like an HTTP request line.
 fn looks_like_http(buf: &[u8]) -> bool {
     const METHODS: &[&[u8]] = &[
         b"GET ",
@@ -249,17 +399,28 @@ fn looks_like_http(buf: &[u8]) -> bool {
     METHODS.iter().any(|m| buf.starts_with(m))
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // Telnet handler — raw TCP, normalizes input, translates \n → \r\n on output
-// ---------------------------------------------------------------------------
+// Uses select! to simultaneously wait for user input and poll for async events
+// ===========================================================================
 
-async fn handle_telnet<B: Bbs>(mut stream: TcpStream, registry: SessionRegistry) {
+async fn handle_telnet<B: Bbs>(
+    mut stream: TcpStream,
+    registry: SessionRegistry,
+    teleconf: TeleconfRegistry,
+    data_dir: PathBuf,
+) {
     let tty = registry.register(Protocol::Telnet);
     tracing::info!("New telnet session: {}", tty);
 
-    let mut bbs = B::new(tty.clone(), registry.clone());
+    let ctx = BbsContext {
+        tty: tty.clone(),
+        registry: registry.clone(),
+        teleconf: teleconf.clone(),
+        data_dir: data_dir.clone(),
+    };
+    let mut bbs = B::new(ctx);
 
-    // Send banner
     let banner = bbs.read();
     if !banner.is_empty() && stream.write_all(&lf_to_crlf(&banner)).await.is_err() {
         registry.unregister(&tty);
@@ -268,26 +429,39 @@ async fn handle_telnet<B: Bbs>(mut stream: TcpStream, registry: SessionRegistry)
 
     let mut buf = [0u8; 1024];
     loop {
-        match stream.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                // Normalize \r\n → \n and bare \r → \n so the BBS sees
-                // clean line endings regardless of client behavior.
-                let normalized = normalize_input(&buf[..n]);
-                bbs.write(&normalized);
+        tokio::select! {
+            result = stream.read(&mut buf) => {
+                match result {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let normalized = normalize_input(&buf[..n]);
+                        bbs.write(&normalized);
+                        let output = bbs.read();
+                        if !output.is_empty() && stream.write_all(&lf_to_crlf(&output)).await.is_err() {
+                            break;
+                        }
+                        if !bbs.is_active() {
+                            tracing::info!("Telnet session ended: {}", tty);
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("telnet read error: {e}");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(POLL_INTERVAL) => {
+                bbs.poll();
                 let output = bbs.read();
                 if !output.is_empty() && stream.write_all(&lf_to_crlf(&output)).await.is_err() {
                     break;
                 }
                 if !bbs.is_active() {
-                    tracing::info!("Telnet session ended: {}", tty);
                     let _ = stream.shutdown().await;
                     break;
                 }
-            }
-            Err(e) => {
-                tracing::warn!("telnet read error: {e}");
-                break;
             }
         }
     }
@@ -295,16 +469,14 @@ async fn handle_telnet<B: Bbs>(mut stream: TcpStream, registry: SessionRegistry)
     registry.unregister(&tty);
 }
 
-/// Normalize line endings: \r\n → \n, bare \r → \n.
-/// This prevents double-processing when telnet clients send CRLF.
 fn normalize_input(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut prev = 0u8;
     for &b in data {
         if b == b'\n' && prev == b'\r' {
-            // \n right after \r: already emitted \n for the \r, skip this \n
+            // \n right after \r: already emitted \n for the \r, skip
         } else if b == b'\r' {
-            out.push(b'\n'); // convert \r to \n
+            out.push(b'\n');
         } else {
             out.push(b);
         }
@@ -313,7 +485,6 @@ fn normalize_input(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Translate \n → \r\n for telnet clients (modems/terminals expect CRLF).
 fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + data.iter().filter(|&&b| b == b'\n').count());
     for &b in data {
@@ -325,22 +496,35 @@ fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // WebSocket handler — \n stays as-is for browser clients
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
-async fn ws_handler<B: Bbs>(
-    axum::extract::State(registry): axum::extract::State<SessionRegistry>,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_session::<B>(socket, registry))
+#[derive(Clone)]
+struct WsState {
+    registry: SessionRegistry,
+    teleconf: TeleconfRegistry,
+    data_dir: PathBuf,
 }
 
-async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, registry: SessionRegistry) {
-    let tty = registry.register(Protocol::WebSocket);
+async fn ws_handler<B: Bbs>(
+    axum::extract::State(state): axum::extract::State<WsState>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_session::<B>(socket, state))
+}
+
+async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
+    let tty = state.registry.register(Protocol::WebSocket);
     tracing::info!("New WS session: {}", tty);
 
-    let mut bbs = B::new(tty.clone(), registry.clone());
+    let ctx = BbsContext {
+        tty: tty.clone(),
+        registry: state.registry.clone(),
+        teleconf: state.teleconf.clone(),
+        data_dir: state.data_dir.clone(),
+    };
+    let mut bbs = B::new(ctx);
 
     let banner = bbs.read();
     if !banner.is_empty() {
@@ -348,48 +532,59 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, registry: SessionRegis
     }
 
     loop {
-        match socket.recv().await {
-            Some(Ok(msg)) => {
-                let input = match msg {
-                    Message::Binary(data) => data.to_vec(),
-                    Message::Text(text) => text.as_bytes().to_vec(),
-                    Message::Close(_) => break,
-                    _ => continue,
-                };
-
-                bbs.write(&input);
+        tokio::select! {
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(msg)) => {
+                        let input = match msg {
+                            Message::Binary(data) => data.to_vec(),
+                            Message::Text(text) => text.as_bytes().to_vec(),
+                            Message::Close(_) => break,
+                            _ => continue,
+                        };
+                        bbs.write(&input);
+                        let output = bbs.read();
+                        if !output.is_empty() {
+                            if socket.send(Message::Binary(Bytes::from(output))).await.is_err() {
+                                break;
+                            }
+                        }
+                        if !bbs.is_active() {
+                            tracing::info!("WS session ended: {}", tty);
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!("WS error: {e}");
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(POLL_INTERVAL) => {
+                bbs.poll();
                 let output = bbs.read();
                 if !output.is_empty() {
-                    if socket
-                        .send(Message::Binary(Bytes::from(output)))
-                        .await
-                        .is_err()
-                    {
+                    if socket.send(Message::Binary(Bytes::from(output))).await.is_err() {
                         break;
                     }
                 }
-
                 if !bbs.is_active() {
-                    tracing::info!("WS session ended: {}", tty);
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
             }
-            Some(Err(e)) => {
-                tracing::warn!("WS error: {e}");
-                break;
-            }
-            None => break,
         }
     }
 
-    registry.unregister(&tty);
+    state.registry.unregister(&tty);
     tracing::info!("WS session closed: {}", tty);
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // HTTP routes
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 async fn health_handler() -> &'static str {
     "ok"
@@ -402,9 +597,9 @@ async fn numbers_handler<B: Bbs>() -> impl IntoResponse {
     }))
 }
 
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // Custom Listener that feeds pre-accepted HTTP connections to axum::serve
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 struct HttpListener {
     rx: mpsc::Receiver<(TcpStream, std::net::SocketAddr)>,
@@ -418,7 +613,6 @@ impl axum::serve::Listener for HttpListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.rx.recv().await {
             Some((stream, addr)) => (stream, addr),
-            // Channel closed: park forever (axum never sees a connection).
             None => std::future::pending().await,
         }
     }
