@@ -286,6 +286,10 @@ pub trait Bbs: Send + 'static {
     /// Called periodically for async events (teleconf messages, etc.).
     /// Default: do nothing.
     fn poll(&mut self) {}
+
+    /// Called when the connection is closing. Use to clean up shared state
+    /// (e.g. leave teleconf channels). Default: do nothing.
+    fn on_disconnect(&mut self) {}
 }
 
 // ===========================================================================
@@ -466,6 +470,7 @@ async fn handle_telnet<B: Bbs>(
         }
     }
 
+    bbs.on_disconnect();
     registry.unregister(&tty);
 }
 
@@ -578,6 +583,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
         }
     }
 
+    bbs.on_disconnect();
     state.registry.unregister(&tty);
     tracing::info!("WS session closed: {}", tty);
 }
