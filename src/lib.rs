@@ -19,7 +19,7 @@
 // for persistence and future P2P sync between nodes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -335,6 +335,448 @@ impl TeleconfRegistry {
 }
 
 // ===========================================================================
+// Conference registry — persistent message areas (like CS/1 conferences)
+// ===========================================================================
+
+/// A conference message header (no body — used for listings).
+#[derive(Clone)]
+pub struct ConfMessageHeader {
+    pub msgno: u64,
+    pub from: String,
+    pub date: String,
+    pub time: String,
+    pub subject: String,
+}
+
+/// A full conference message (header + body).
+#[derive(Clone)]
+pub struct ConfMessage {
+    pub msgno: u64,
+    pub from: String,
+    pub date: String,
+    pub time: String,
+    pub subject: String,
+    pub body: String,
+}
+
+/// Per-user state for a conference area.
+#[derive(Clone)]
+pub struct ConfUserState {
+    pub confname: String,
+    pub lastmsg: u64,
+}
+
+/// Shared, thread-safe conference registry. Cloned cheaply (Arc inside).
+///
+/// Persistence model (mirrors CS/1):
+///   {data_dir}/conf/{area}.cnf  — append-only text, messages with headers
+///   {data_dir}/conf/{area}.idx  — one byte-offset per line (text)
+///   {data_dir}/cinfo/{user}.cinfo — "confname lastmsg" per line
+///
+/// Message numbers are 1-based and stable. Deleted messages keep their
+/// number but have offset -1 in the index.
+#[derive(Clone)]
+pub struct ConfRegistry {
+    inner: Arc<Mutex<ConfState>>,
+    data_dir: PathBuf,
+}
+
+struct ConfState {
+    /// Cache of (area → max message number) loaded from disk.
+    area_cache: HashMap<String, u64>,
+}
+
+impl ConfRegistry {
+    pub fn new(data_dir: PathBuf) -> Self {
+        let conf_dir = data_dir.join("conf");
+        let cinfo_dir = data_dir.join("cinfo");
+        let _ = std::fs::create_dir_all(&conf_dir);
+        let _ = std::fs::create_dir_all(&cinfo_dir);
+
+        ConfRegistry {
+            inner: Arc::new(Mutex::new(ConfState {
+                area_cache: HashMap::new(),
+            })),
+            data_dir,
+        }
+    }
+
+    fn conf_dir(&self) -> PathBuf {
+        self.data_dir.join("conf")
+    }
+
+    fn cinfo_dir(&self) -> PathBuf {
+        self.data_dir.join("cinfo")
+    }
+
+    fn cnf_path(&self, area: &str) -> PathBuf {
+        self.conf_dir().join(format!("{area}.cnf"))
+    }
+
+    fn idx_path(&self, area: &str) -> PathBuf {
+        self.conf_dir().join(format!("{area}.idx"))
+    }
+
+    fn cinfo_path(&self, user: &str) -> PathBuf {
+        self.cinfo_dir().join(format!("{user}.cinfo"))
+    }
+
+    /// Check if a conference area exists (has a .cnf file).
+    pub fn area_exists(&self, area: &str) -> bool {
+        self.cnf_path(area).exists()
+    }
+
+    /// Create a new conference area. Returns Ok if created or already exists.
+    pub fn create_area(&self, area: &str) -> std::io::Result<()> {
+        let cnf = self.cnf_path(area);
+        if !cnf.exists() {
+            std::fs::File::create(&cnf)?;
+            std::fs::File::create(self.idx_path(area))?;
+        }
+        Ok(())
+    }
+
+    /// List all conference areas (by scanning the conf dir for .cnf files).
+    pub fn list_areas(&self) -> Vec<String> {
+        let mut areas = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.conf_dir()) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(base) = name.strip_suffix(".cnf") {
+                        areas.push(base.to_string());
+                    }
+                }
+            }
+        }
+        areas.sort();
+        areas
+    }
+
+    /// Count total messages in an area (including deleted ones, like CS/1's maxmsg).
+    pub fn count_msgs(&self, area: &str) -> u64 {
+        let idx = self.idx_path(area);
+        match std::fs::read_to_string(&idx) {
+            Ok(content) => content.lines().filter(|l| !l.is_empty()).count() as u64,
+            Err(_) => 0,
+        }
+    }
+
+    /// Add a message to an area. Returns the assigned message number.
+    pub fn add_msg(
+        &self,
+        area: &str,
+        from: &str,
+        subject: &str,
+        body: &str,
+    ) -> std::io::Result<u64> {
+        // Ensure area exists
+        self.create_area(area)?;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (date_str, time_str) = format_datetime(now);
+
+        // Append message text to .cnf
+        let cnf = self.cnf_path(area);
+        let offset = std::fs::metadata(&cnf).map(|m| m.len()).unwrap_or(0);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&cnf)?;
+        let msgno = self.count_msgs(area) + 1;
+
+        writeln!(file, "Msg:    {}", msgno)?;
+        writeln!(file, "De:     {}", from)?;
+        writeln!(file, "Fecha:  {}", date_str)?;
+        writeln!(file, "Hora:   {}", time_str)?;
+        writeln!(file, "Tema:   {}", subject)?;
+        writeln!(file)?;
+        for line in body.lines() {
+            writeln!(file, "{}", line)?;
+        }
+        // Blank line separator between messages
+        writeln!(file)?;
+
+        // Append offset to .idx
+        let idx = self.idx_path(area);
+        let mut idx_file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&idx)?;
+        writeln!(idx_file, "{}", offset)?;
+
+        // Update cache
+        let mut state = self.inner.lock().unwrap();
+        state.area_cache.insert(area.to_string(), msgno);
+
+        Ok(msgno)
+    }
+
+    /// Read the offset for a message number from the index.
+    /// Returns None if the message doesn't exist or is deleted (offset -1).
+    fn read_offset(&self, area: &str, msgno: u64) -> Option<u64> {
+        let idx = self.idx_path(area);
+        let content = std::fs::read_to_string(&idx).ok()?;
+        let line = content.lines().nth((msgno - 1) as usize)?;
+        let offset: i64 = line.trim().parse().ok()?;
+        if offset < 0 {
+            None // deleted
+        } else {
+            Some(offset as u64)
+        }
+    }
+
+    /// Get a full message by number.
+    pub fn get_msg(&self, area: &str, msgno: u64) -> Option<ConfMessage> {
+        let offset = self.read_offset(area, msgno)?;
+        let cnf = self.cnf_path(area);
+        let mut file = std::fs::File::open(&cnf).ok()?;
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset)).ok()?;
+
+        // Read until we hit the next "Msg:" delimiter or EOF
+        let mut content = String::new();
+        file.read_to_string(&mut content).ok()?;
+
+        let mut lines = content.lines();
+        let mut header_from = String::new();
+        let mut header_date = String::new();
+        let mut header_time = String::new();
+        let mut header_subject = String::new();
+        let mut body_lines = Vec::new();
+        let mut in_body = false;
+
+        for line in lines.by_ref() {
+            if in_body {
+                // Stop at next message delimiter
+                if line.starts_with("Msg:") {
+                    break;
+                }
+                body_lines.push(line.to_string());
+            } else if let Some(rest) = line.strip_prefix("De:     ") {
+                header_from = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("Fecha:  ") {
+                header_date = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("Hora:   ") {
+                header_time = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("Tema:   ") {
+                header_subject = rest.to_string();
+            } else if line.is_empty() && !header_from.is_empty() {
+                in_body = true;
+            }
+        }
+
+        // Trim trailing empty lines from body
+        while body_lines.last().map_or(false, |l| l.is_empty()) {
+            body_lines.pop();
+        }
+
+        Some(ConfMessage {
+            msgno,
+            from: header_from,
+            date: header_date,
+            time: header_time,
+            subject: header_subject,
+            body: body_lines.join("\n"),
+        })
+    }
+
+    /// List message headers in a range (inclusive). Like CS/1's showconf.
+    /// If `to` is 0, lists up to the last message.
+    pub fn list_headers(&self, area: &str, from: u64, to: u64) -> Vec<ConfMessageHeader> {
+        let max = self.count_msgs(area);
+        let to = if to == 0 { max } else { to.min(max) };
+        let from = from.max(1);
+
+        let mut result = Vec::new();
+        for msgno in from..=to {
+            if let Some(offset) = self.read_offset(area, msgno) {
+                if let Some(hdr) = self.read_header(area, offset, msgno) {
+                    result.push(hdr);
+                }
+            }
+        }
+        result
+    }
+
+    /// Read only the header portion of a message at a given offset.
+    fn read_header(&self, area: &str, offset: u64, msgno: u64) -> Option<ConfMessageHeader> {
+        let cnf = self.cnf_path(area);
+        let mut file = std::fs::File::open(&cnf).ok()?;
+        use std::io::{Read, SeekFrom};
+        file.seek(SeekFrom::Start(offset)).ok()?;
+
+        // Read enough for the header (headers are small)
+        let mut buf = [0u8; 512];
+        let n = file.read(&mut buf).ok()?;
+        let content = String::from_utf8_lossy(&buf[..n]).to_string();
+
+        let mut header_from = String::new();
+        let mut header_date = String::new();
+        let mut header_time = String::new();
+        let mut header_subject = String::new();
+
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("De:     ") {
+                header_from = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("Fecha:  ") {
+                header_date = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("Hora:   ") {
+                header_time = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("Tema:   ") {
+                header_subject = rest.to_string();
+            } else if line.is_empty() && !header_from.is_empty() {
+                break; // header ends at blank line
+            }
+        }
+
+        if header_from.is_empty() {
+            return None;
+        }
+
+        Some(ConfMessageHeader {
+            msgno,
+            from: header_from,
+            date: header_date,
+            time: header_time,
+            subject: header_subject,
+        })
+    }
+
+    /// Delete a message (moderator operation). Marks offset as -1 in index.
+    pub fn delete_msg(&self, area: &str, msgno: u64) -> std::io::Result<()> {
+        let idx = self.idx_path(area);
+        let content = std::fs::read_to_string(&idx)?;
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        let pos = (msgno - 1) as usize;
+        if pos < lines.len() {
+            lines[pos] = "-1".to_string();
+            std::fs::write(&idx, lines.join("\n") + "\n")?;
+        }
+        Ok(())
+    }
+
+    // -- Per-user tracking --
+
+    /// Read all conference state for a user.
+    fn load_user_state(&self, user: &str) -> Vec<ConfUserState> {
+        let path = self.cinfo_path(user);
+        match std::fs::read_to_string(&path) {
+            Ok(content) => content
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let confname = parts.next()?;
+                    let lastmsg: u64 = parts.next()?.parse().ok()?;
+                    Some(ConfUserState {
+                        confname: confname.to_string(),
+                        lastmsg,
+                    })
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Save all conference state for a user.
+    fn save_user_state(&self, user: &str, states: &[ConfUserState]) -> std::io::Result<()> {
+        let path = self.cinfo_path(user);
+        let mut content = String::new();
+        for s in states {
+            content.push_str(&format!("{} {}\n", s.confname, s.lastmsg));
+        }
+        std::fs::write(&path, content)
+    }
+
+    /// Get the last message read by a user in a conference area.
+    pub fn get_last_read(&self, user: &str, area: &str) -> u64 {
+        let states = self.load_user_state(user);
+        states
+            .iter()
+            .find(|s| s.confname.eq_ignore_ascii_case(area))
+            .map(|s| s.lastmsg)
+            .unwrap_or(0)
+    }
+
+    /// Set the last message read by a user in a conference area.
+    pub fn set_last_read(&self, user: &str, area: &str, msgno: u64) {
+        let mut states = self.load_user_state(user);
+        if let Some(s) = states.iter_mut().find(|s| s.confname.eq_ignore_ascii_case(area)) {
+            s.lastmsg = msgno;
+        } else {
+            states.push(ConfUserState {
+                confname: area.to_string(),
+                lastmsg: msgno,
+            });
+        }
+        let _ = self.save_user_state(user, &states);
+    }
+
+    /// Count new (unread) messages for a user in an area.
+    pub fn count_new(&self, user: &str, area: &str) -> u64 {
+        let total = self.count_msgs(area);
+        let last = self.get_last_read(user, area);
+        total.saturating_sub(last)
+    }
+
+    /// List all conferences a user has joined (has state for).
+    pub fn list_user_areas(&self, user: &str) -> Vec<ConfUserState> {
+        self.load_user_state(user)
+    }
+
+    /// List new messages across all areas for a user (like CS/1's shownew).
+    pub fn list_new(&self, user: &str) -> Vec<(String, u64)> {
+        let states = self.load_user_state(user);
+        let mut result = Vec::new();
+        for s in &states {
+            let total = self.count_msgs(&s.confname);
+            let new = total.saturating_sub(s.lastmsg);
+            if new > 0 {
+                result.push((s.confname.clone(), new));
+            }
+        }
+        result
+    }
+}
+
+/// Format a Unix timestamp as (date, time) in dd/mm/yy hh:mm:ss format
+/// (matching CS/1's convention).
+fn format_datetime(ts: u64) -> (String, String) {
+    // Simple civil time calculation (no external chrono dep)
+    let secs = ts as i64;
+    let days = secs / 86400;
+    let secs_of_day = secs % 86400;
+    if secs_of_day < 0 {
+        // shouldn't happen for post-epoch timestamps
+    }
+    let h = (secs_of_day / 3600) as u32;
+    let m = ((secs_of_day % 3600) / 60) as u32;
+    let s = (secs_of_day % 60) as u32;
+
+    // Days since 1970-01-01 → civil date
+    let (year, month, day) = days_to_ymd(days);
+
+    let date = format!("{:02}/{:02}/{:02}", day, month, year % 100);
+    let time = format!("{:02}:{:02}:{:02}", h, m, s);
+    (date, time)
+}
+
+/// Convert days since 1970-01-01 to (year, month, day).
+/// Algorithm from Howard Hinnant's date library (public domain).
+fn days_to_ymd(days: i64) -> (i32, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let y = yoe as i32 + era as i32 * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ===========================================================================
 // BbsContext — everything passed to a Bbs session on creation
 // ===========================================================================
 
@@ -344,6 +786,7 @@ pub struct BbsContext {
     pub tty: String,
     pub registry: SessionRegistry,
     pub teleconf: TeleconfRegistry,
+    pub conf: ConfRegistry,
     pub data_dir: PathBuf,
 }
 
@@ -414,10 +857,12 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
 
     let registry = SessionRegistry::new();
     let teleconf = TeleconfRegistry::new(data_dir.clone());
+    let conf = ConfRegistry::new(data_dir.clone());
 
     let ws_state = WsState {
         registry: registry.clone(),
         teleconf: teleconf.clone(),
+        conf: conf.clone(),
         data_dir: data_dir.clone(),
     };
 
@@ -451,6 +896,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
         let tx = http_tx.clone();
         let reg = registry.clone();
         let tel = teleconf.clone();
+        let cnf = conf.clone();
         let dd = data_dir.clone();
         tokio::spawn(async move {
             let mut peek_buf = [0u8; 16];
@@ -462,7 +908,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
             if is_http {
                 let _ = tx.send((stream, peer)).await;
             } else {
-                handle_telnet::<B>(stream, reg, tel, dd).await;
+                handle_telnet::<B>(stream, reg, tel, cnf, dd).await;
             }
         });
     }
@@ -491,6 +937,7 @@ async fn handle_telnet<B: Bbs>(
     mut stream: TcpStream,
     registry: SessionRegistry,
     teleconf: TeleconfRegistry,
+    conf: ConfRegistry,
     data_dir: PathBuf,
 ) {
     let tty = registry.register(Protocol::Telnet);
@@ -503,6 +950,7 @@ async fn handle_telnet<B: Bbs>(
         tty: tty.clone(),
         registry: registry.clone(),
         teleconf: teleconf.clone(),
+        conf: conf.clone(),
         data_dir: data_dir.clone(),
     };
     let mut bbs = B::new(ctx);
@@ -592,6 +1040,7 @@ fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
 struct WsState {
     registry: SessionRegistry,
     teleconf: TeleconfRegistry,
+    conf: ConfRegistry,
     data_dir: PathBuf,
 }
 
@@ -610,6 +1059,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
         tty: tty.clone(),
         registry: state.registry.clone(),
         teleconf: state.teleconf.clone(),
+        conf: state.conf.clone(),
         data_dir: state.data_dir.clone(),
     };
     let mut bbs = B::new(ctx);
