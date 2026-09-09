@@ -137,6 +137,7 @@ pub struct SessionEntry {
     pub tty: String,
     pub user: String,
     pub protocol: Protocol,
+    pub in_teleconf: bool,
 }
 
 /// Shared, thread-safe registry of all active sessions.
@@ -174,6 +175,7 @@ impl SessionRegistry {
             tty: tty.clone(),
             user: String::new(),
             protocol,
+            in_teleconf: false,
         });
         tracing::info!("Registered session {} ({:?})", tty, protocol);
         tty
@@ -189,6 +191,13 @@ impl SessionRegistry {
         let mut list = self.inner.lock().unwrap();
         if let Some(s) = list.sessions.iter_mut().find(|s| s.tty == tty) {
             s.user = user.to_string();
+        }
+    }
+
+    pub fn set_teleconf(&self, tty: &str, in_teleconf: bool) {
+        let mut list = self.inner.lock().unwrap();
+        if let Some(s) = list.sessions.iter_mut().find(|s| s.tty == tty) {
+            s.in_teleconf = in_teleconf;
         }
     }
 
