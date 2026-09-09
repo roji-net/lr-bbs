@@ -1388,6 +1388,12 @@ pub trait Bbs: Send + 'static {
     /// Called when the connection is closing. Use to clean up shared state
     /// (e.g. leave teleconf channels). Default: do nothing.
     fn on_disconnect(&mut self) {}
+
+    /// Returns true when the BBS is in raw binary transfer mode (XMODEM).
+    /// When true, the transport passes bytes through without text processing
+    /// (no IAC stripping, no normalization, no CRLF conversion).
+    /// For WebSocket, binary frames are used.
+    fn raw_mode(&self) -> bool { false }
 }
 
 // ===========================================================================
@@ -1554,12 +1560,19 @@ async fn handle_telnet<B: Bbs>(
                 match result {
                     Ok(0) => break,
                     Ok(n) => {
-                        let filtered = filter_iac(&buf[..n]);
-                        let normalized = normalize_input(&filtered);
-                        bbs.write(&normalized);
+                        if bbs.raw_mode() {
+                            bbs.write(&buf[..n]);
+                        } else {
+                            let filtered = filter_iac(&buf[..n]);
+                            let normalized = normalize_input(&filtered);
+                            bbs.write(&normalized);
+                        }
                         let output = bbs.read();
-                        if !output.is_empty() && stream.write_all(&lf_to_crlf(&output)).await.is_err() {
-                            break;
+                        if !output.is_empty() {
+                            let data = if bbs.raw_mode() { output } else { lf_to_crlf(&output) };
+                            if stream.write_all(&data).await.is_err() {
+                                break;
+                            }
                         }
                         if !bbs.is_active() {
                             tracing::info!("Telnet session ended: {}", tty);
@@ -1576,8 +1589,11 @@ async fn handle_telnet<B: Bbs>(
             _ = tokio::time::sleep(POLL_INTERVAL) => {
                 bbs.poll();
                 let output = bbs.read();
-                if !output.is_empty() && stream.write_all(&lf_to_crlf(&output)).await.is_err() {
-                    break;
+                if !output.is_empty() {
+                    let data = if bbs.raw_mode() { output } else { lf_to_crlf(&output) };
+                    if stream.write_all(&data).await.is_err() {
+                        break;
+                    }
                 }
                 if !bbs.is_active() {
                     let _ = stream.shutdown().await;
@@ -1672,11 +1688,16 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                             Message::Close(_) => break,
                             _ => continue,
                         };
-                        let input = normalize_input(&raw);
-                        bbs.write(&input);
+                        if bbs.raw_mode() {
+                            bbs.write(&raw);
+                        } else {
+                            let input = normalize_input(&raw);
+                            bbs.write(&input);
+                        }
                         let output = bbs.read();
                         if !output.is_empty() {
-                            if socket.send(Message::Binary(Bytes::from(lf_to_crlf(&output)))).await.is_err() {
+                            let data = if bbs.raw_mode() { output } else { lf_to_crlf(&output) };
+                            if socket.send(Message::Binary(Bytes::from(data))).await.is_err() {
                                 break;
                             }
                         }
@@ -1697,7 +1718,8 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                 bbs.poll();
                 let output = bbs.read();
                 if !output.is_empty() {
-                    if socket.send(Message::Binary(Bytes::from(lf_to_crlf(&output)))).await.is_err() {
+                    let data = if bbs.raw_mode() { output } else { lf_to_crlf(&output) };
+                    if socket.send(Message::Binary(Bytes::from(data))).await.is_err() {
                         break;
                     }
                 }
