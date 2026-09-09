@@ -42,6 +42,76 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RING_SIZE: usize = 200;
 
 // ===========================================================================
+// Telnet IAC constants (RFC 854)
+// ===========================================================================
+
+const IAC: u8 = 0xFF;
+const WILL: u8 = 0xFB;
+const WONT: u8 = 0xFC;
+const DO: u8 = 0xFD;
+const DONT: u8 = 0xFE;
+const ECHO_OPT: u8 = 0x01;
+const SGA: u8 = 0x03;
+
+/// IAC negotiation bytes sent at the start of each Telnet connection to
+/// switch the client to character mode (server-side echo, no local line
+/// buffering).
+fn telnet_iac_negotiation() -> &'static [u8] {
+    &[
+        IAC, WILL, ECHO_OPT, // Server will echo
+        IAC, WILL, SGA,      // Server will suppress go-ahead
+        IAC, DO, SGA,        // Client should suppress go-ahead
+    ]
+}
+
+/// Strip IAC commands from client input. IAC IAC → literal 0xFF.
+fn filter_iac(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == IAC {
+            if i + 2 > data.len() {
+                break; // incomplete, skip
+            }
+            match data[i + 1] {
+                IAC => {
+                    out.push(IAC);
+                    i += 2;
+                }
+                WILL | WONT | DO | DONT => {
+                    if i + 3 <= data.len() {
+                        i += 3;
+                    } else {
+                        break;
+                    }
+                }
+                0xFA => {
+                    // subnegotiation: skip until IAC SE (0xF0)
+                    i += 2;
+                    while i + 1 < data.len() {
+                        if data[i] == IAC && data[i + 1] == 0xF0 {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i > data.len() {
+                        i = data.len();
+                    }
+                }
+                _ => {
+                    i += 2; // other 2-byte command
+                }
+            }
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+// ===========================================================================
 // Session registry — shared state across all connections
 // ===========================================================================
 
@@ -417,6 +487,9 @@ async fn handle_telnet<B: Bbs>(
     let tty = registry.register(Protocol::Telnet);
     tracing::info!("New telnet session: {}", tty);
 
+    // Send IAC negotiation: switch client to character mode
+    let _ = stream.write_all(telnet_iac_negotiation()).await;
+
     let ctx = BbsContext {
         tty: tty.clone(),
         registry: registry.clone(),
@@ -438,7 +511,8 @@ async fn handle_telnet<B: Bbs>(
                 match result {
                     Ok(0) => break,
                     Ok(n) => {
-                        let normalized = normalize_input(&buf[..n]);
+                        let filtered = filter_iac(&buf[..n]);
+                        let normalized = normalize_input(&filtered);
                         bbs.write(&normalized);
                         let output = bbs.read();
                         if !output.is_empty() && stream.write_all(&lf_to_crlf(&output)).await.is_err() {
