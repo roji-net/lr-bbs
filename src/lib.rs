@@ -1019,6 +1019,335 @@ impl UserRegistry {
         let state = self.inner.lock().unwrap();
         state.name_index.len() as u64
     }
+
+    // -- Profile --
+
+    fn profile_path(&self, username: &str) -> PathBuf {
+        self.users_dir().join(format!("{}.per", username.to_uppercase()))
+    }
+
+    /// Get a user's profile. Returns default (empty) if not set.
+    pub fn get_profile(&self, username: &str) -> Option<UserProfile> {
+        if !self.exists(username) {
+            return None;
+        }
+        let path = self.profile_path(username);
+        let content = std::fs::read_to_string(&path).ok()?;
+        let mut prof = UserProfile::default();
+        let mut in_notes = false;
+        let mut notes_lines = Vec::new();
+        for line in content.lines() {
+            if in_notes {
+                notes_lines.push(line.to_string());
+                continue;
+            }
+            if let Some((key, val)) = line.split_once('=') {
+                match key {
+                    "nombre" => prof.nombre = val.to_string(),
+                    "profesion" => prof.profesion = val.to_string(),
+                    "ocupacion" => prof.ocupacion = val.to_string(),
+                    "nacimiento" => prof.nacimiento = val.to_string(),
+                    "computador" => prof.computador = val.to_string(),
+                    "intereses" => prof.intereses = val.to_string(),
+                    "notas" => {
+                        if !val.is_empty() {
+                            notes_lines.push(val.to_string());
+                        }
+                        in_notes = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        prof.notas = notes_lines.join("\n");
+        Some(prof)
+    }
+
+    /// Save a user's profile.
+    pub fn set_profile(&self, username: &str, prof: &UserProfile) -> std::io::Result<()> {
+        let path = self.profile_path(username);
+        let mut content = String::new();
+        content.push_str(&format!("nombre={}\n", prof.nombre));
+        content.push_str(&format!("profesion={}\n", prof.profesion));
+        content.push_str(&format!("ocupacion={}\n", prof.ocupacion));
+        content.push_str(&format!("nacimiento={}\n", prof.nacimiento));
+        content.push_str(&format!("computador={}\n", prof.computador));
+        content.push_str(&format!("intereses={}\n", prof.intereses));
+        content.push_str(&format!("notas={}\n", prof.notas));
+        std::fs::write(&path, content)
+    }
+
+    /// Check if a user has a profile set.
+    pub fn has_profile(&self, username: &str) -> bool {
+        self.profile_path(username).exists()
+    }
+}
+
+/// User profile data (matching CS/1's PERFIL.C fields).
+#[derive(Clone, Debug, Default)]
+pub struct UserProfile {
+    pub nombre: String,
+    pub profesion: String,
+    pub ocupacion: String,
+    pub nacimiento: String,
+    pub computador: String,
+    pub intereses: String,
+    pub notas: String,
+}
+
+// ===========================================================================
+// MailRegistry — persistent inter-user mail (shared by all BBS apps)
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+pub struct MailMessage {
+    pub msgno: u64,
+    pub from: String,
+    pub date: String,
+    pub time: String,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MailHeader {
+    pub msgno: u64,
+    pub from: String,
+    pub date: String,
+    pub time: String,
+    pub subject: String,
+}
+
+#[derive(Clone)]
+pub struct MailRegistry {
+    inner: Arc<Mutex<MailState>>,
+    data_dir: PathBuf,
+}
+
+struct MailState {
+    /// Cache: username → next message number
+    seq_cache: HashMap<String, u64>,
+}
+
+impl MailRegistry {
+    pub fn new(data_dir: PathBuf) -> Self {
+        let mail_dir = data_dir.join("mail");
+        let _ = std::fs::create_dir_all(&mail_dir);
+
+        let mut seq_cache = HashMap::new();
+        // Scan existing .seq files to rebuild sequence cache
+        // .seq stores the last used msgno; next is +1
+        if let Ok(entries) = std::fs::read_dir(&mail_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("seq") {
+                    continue;
+                }
+                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        if let Ok(n) = content.trim().parse::<u64>() {
+                            seq_cache.insert(name.to_uppercase(), n + 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            inner: Arc::new(Mutex::new(MailState { seq_cache })),
+            data_dir,
+        }
+    }
+
+    fn mail_dir(&self) -> PathBuf {
+        self.data_dir.join("mail")
+    }
+
+    fn mailbox_path(&self, username: &str) -> PathBuf {
+        self.mail_dir().join(format!("{}.mai", username.to_uppercase()))
+    }
+
+    fn seq_path(&self, username: &str) -> PathBuf {
+        self.mail_dir().join(format!("{}.seq", username.to_uppercase()))
+    }
+
+    /// Get the next message number for a user's mailbox.
+    fn next_msgno(&self, username: &str) -> u64 {
+        let mut state = self.inner.lock().unwrap();
+        let upper = username.to_uppercase();
+        let n = state.seq_cache.entry(upper.clone()).or_insert(1);
+        let msgno = *n;
+        *n += 1;
+        // Persist the sequence
+        let _ = std::fs::write(self.seq_path(&upper), msgno.to_string());
+        msgno
+    }
+
+    /// Send mail from one user to another.
+    /// Returns the message number assigned, or error if recipient doesn't exist.
+    pub fn send(&self, from: &str, to: &str, subject: &str, body: &str) -> std::io::Result<u64> {
+        let upper_to = to.to_uppercase();
+        let msgno = self.next_msgno(&upper_to);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (date_str, time_str) = format_datetime(now);
+
+        let path = self.mailbox_path(&upper_to);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)?;
+        writeln!(file, "Msg:    {}", msgno)?;
+        writeln!(file, "De:     {}", from.to_uppercase())?;
+        writeln!(file, "Fecha:  {}", date_str)?;
+        writeln!(file, "Hora:   {}", time_str)?;
+        writeln!(file, "Tema:   {}", subject)?;
+        writeln!(file)?;
+        writeln!(file, "{}", body)?;
+        writeln!(file, "---")?;
+        Ok(msgno)
+    }
+
+    /// List all mail headers for a user.
+    pub fn list_headers(&self, username: &str) -> Vec<MailHeader> {
+        let path = self.mailbox_path(username);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let mut headers = Vec::new();
+        let mut current = MailHeader {
+            msgno: 0,
+            from: String::new(),
+            date: String::new(),
+            time: String::new(),
+            subject: String::new(),
+        };
+        let mut in_msg = false;
+        for line in content.lines() {
+            if line.starts_with("Msg:") {
+                if in_msg && current.msgno > 0 {
+                    headers.push(current.clone());
+                }
+                current = MailHeader {
+                    msgno: line[4..].trim().parse().unwrap_or(0),
+                    from: String::new(),
+                    date: String::new(),
+                    time: String::new(),
+                    subject: String::new(),
+                };
+                in_msg = true;
+            } else if in_msg {
+                if let Some(val) = line.strip_prefix("De:") {
+                    current.from = val.trim().to_string();
+                } else if let Some(val) = line.strip_prefix("Fecha:") {
+                    current.date = val.trim().to_string();
+                } else if let Some(val) = line.strip_prefix("Hora:") {
+                    current.time = val.trim().to_string();
+                } else if let Some(val) = line.strip_prefix("Tema:") {
+                    current.subject = val.trim().to_string();
+                } else if line == "---" {
+                    if current.msgno > 0 {
+                        headers.push(current.clone());
+                    }
+                    in_msg = false;
+                }
+            }
+        }
+        headers
+    }
+
+    /// Read a specific mail message by number.
+    pub fn get_msg(&self, username: &str, msgno: u64) -> Option<MailMessage> {
+        let path = self.mailbox_path(username);
+        let content = std::fs::read_to_string(&path).ok()?;
+        let mut in_target = false;
+        let mut msg = MailMessage {
+            msgno,
+            from: String::new(),
+            date: String::new(),
+            time: String::new(),
+            subject: String::new(),
+            body: String::new(),
+        };
+        let mut body_lines = Vec::new();
+        let mut in_body = false;
+        for line in content.lines() {
+            if line.starts_with("Msg:") {
+                let n: u64 = line[4..].trim().parse().unwrap_or(0);
+                if n == msgno {
+                    in_target = true;
+                    in_body = false;
+                    body_lines.clear();
+                } else if in_target {
+                    // Next message, we're done
+                    break;
+                }
+                continue;
+            }
+            if in_target {
+                if in_body {
+                    if line == "---" {
+                        break;
+                    }
+                    body_lines.push(line.to_string());
+                } else {
+                    if let Some(val) = line.strip_prefix("De:") {
+                        msg.from = val.trim().to_string();
+                    } else if let Some(val) = line.strip_prefix("Fecha:") {
+                        msg.date = val.trim().to_string();
+                    } else if let Some(val) = line.strip_prefix("Hora:") {
+                        msg.time = val.trim().to_string();
+                    } else if let Some(val) = line.strip_prefix("Tema:") {
+                        msg.subject = val.trim().to_string();
+                    } else if line.is_empty() {
+                        in_body = true;
+                    }
+                }
+            }
+        }
+        if in_target {
+            msg.body = body_lines.join("\n");
+            Some(msg)
+        } else {
+            None
+        }
+    }
+
+    /// Delete a mail message by number (rewrites mailbox without it).
+    pub fn delete_msg(&self, username: &str, msgno: u64) -> std::io::Result<()> {
+        let path = self.mailbox_path(username);
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut output = String::new();
+        let mut skip = false;
+        for line in content.lines() {
+            if line.starts_with("Msg:") {
+                let n: u64 = line[4..].trim().parse().unwrap_or(0);
+                skip = n == msgno;
+            }
+            if !skip {
+                output.push_str(line);
+                output.push('\n');
+            }
+            if line == "---" {
+                skip = false;
+            }
+        }
+        std::fs::write(&path, output)
+    }
+
+    /// Count messages in a user's mailbox.
+    pub fn count(&self, username: &str) -> u64 {
+        self.list_headers(username).len() as u64
+    }
+
+    /// Check if user has any mail.
+    pub fn has_mail(&self, username: &str) -> bool {
+        self.mailbox_path(username).exists()
+    }
 }
 
 // ===========================================================================
@@ -1033,6 +1362,7 @@ pub struct BbsContext {
     pub teleconf: TeleconfRegistry,
     pub conf: ConfRegistry,
     pub users: UserRegistry,
+    pub mail: MailRegistry,
     pub data_dir: PathBuf,
 }
 
@@ -1105,12 +1435,14 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
     let teleconf = TeleconfRegistry::new(data_dir.clone());
     let conf = ConfRegistry::new(data_dir.clone());
     let users = UserRegistry::new(data_dir.clone());
+    let mail = MailRegistry::new(data_dir.clone());
 
     let ws_state = WsState {
         registry: registry.clone(),
         teleconf: teleconf.clone(),
         conf: conf.clone(),
         users: users.clone(),
+        mail: mail.clone(),
         data_dir: data_dir.clone(),
     };
 
@@ -1146,6 +1478,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
         let tel = teleconf.clone();
         let cnf = conf.clone();
         let usr = users.clone();
+        let ml = mail.clone();
         let dd = data_dir.clone();
         tokio::spawn(async move {
             let mut peek_buf = [0u8; 16];
@@ -1157,7 +1490,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
             if is_http {
                 let _ = tx.send((stream, peer)).await;
             } else {
-                handle_telnet::<B>(stream, reg, tel, cnf, usr, dd).await;
+                handle_telnet::<B>(stream, reg, tel, cnf, usr, ml, dd).await;
             }
         });
     }
@@ -1188,6 +1521,7 @@ async fn handle_telnet<B: Bbs>(
     teleconf: TeleconfRegistry,
     conf: ConfRegistry,
     users: UserRegistry,
+    mail: MailRegistry,
     data_dir: PathBuf,
 ) {
     let tty = registry.register(Protocol::Telnet);
@@ -1202,6 +1536,7 @@ async fn handle_telnet<B: Bbs>(
         teleconf: teleconf.clone(),
         conf: conf.clone(),
         users: users.clone(),
+        mail: mail.clone(),
         data_dir: data_dir.clone(),
     };
     let mut bbs = B::new(ctx);
@@ -1295,6 +1630,7 @@ struct WsState {
     teleconf: TeleconfRegistry,
     conf: ConfRegistry,
     users: UserRegistry,
+    mail: MailRegistry,
     data_dir: PathBuf,
 }
 
@@ -1315,6 +1651,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
         teleconf: state.teleconf.clone(),
         conf: state.conf.clone(),
         users: state.users.clone(),
+        mail: state.mail.clone(),
         data_dir: state.data_dir.clone(),
     };
     let mut bbs = B::new(ctx);
