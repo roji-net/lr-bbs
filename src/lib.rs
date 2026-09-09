@@ -1023,17 +1023,19 @@ fn normalize_input(data: &[u8]) -> Vec<u8> {
 
 fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + data.iter().filter(|&&b| b == b'\n').count());
+    let mut prev = 0u8;
     for &b in data {
-        if b == b'\n' {
+        if b == b'\n' && prev != b'\r' {
             out.push(b'\r');
         }
         out.push(b);
+        prev = b;
     }
     out
 }
 
 // ===========================================================================
-// WebSocket handler — \n stays as-is for browser clients
+// WebSocket handler — same CRLF output as Telnet, normalized input
 // ===========================================================================
 
 #[derive(Clone)]
@@ -1074,12 +1076,13 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(msg)) => {
-                        let input = match msg {
+                        let raw = match msg {
                             Message::Binary(data) => data.to_vec(),
                             Message::Text(text) => text.as_bytes().to_vec(),
                             Message::Close(_) => break,
                             _ => continue,
                         };
+                        let input = normalize_input(&raw);
                         bbs.write(&input);
                         let output = bbs.read();
                         if !output.is_empty() {
