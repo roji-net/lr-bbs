@@ -1476,7 +1476,7 @@ pub fn main<B: Bbs>() {
 }
 
 pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) {
-    // Bind to IPv4 only — the homelab has IPv6 disabled locally.
+    // Bind to IPv4 only for maximum compatibility with classic Telnet clients.
     let addr = format!("0.0.0.0:{port}");
     let listener = TcpListener::bind(&addr).await.unwrap();
     tracing::info!("{} BBS server listening on {}", B::name(), addr);
