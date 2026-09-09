@@ -148,8 +148,6 @@ pub struct SessionRegistry {
 
 struct SessionList {
     sessions: Vec<SessionEntry>,
-    next_telnet: u16,
-    next_ws: u16,
 }
 
 impl SessionRegistry {
@@ -157,20 +155,26 @@ impl SessionRegistry {
         SessionRegistry {
             inner: Arc::new(Mutex::new(SessionList {
                 sessions: Vec::new(),
-                next_telnet: 1,
-                next_ws: 1,
             })),
         }
     }
 
     pub fn register(&self, protocol: Protocol) -> String {
         let mut list = self.inner.lock().unwrap();
-        let n = match protocol {
-            Protocol::Telnet => &mut list.next_telnet,
-            Protocol::WebSocket => &mut list.next_ws,
-        };
-        let tty = format!("{}{:02}", protocol.prefix(), *n);
-        *n += 1;
+        // Find the lowest available number for this protocol (1..=99)
+        let prefix = protocol.prefix();
+        let used: std::collections::HashSet<u16> = list
+            .sessions
+            .iter()
+            .filter(|s| s.protocol == protocol)
+            .filter_map(|s| {
+                s.tty
+                    .strip_prefix(prefix)
+                    .and_then(|n| n.parse::<u16>().ok())
+            })
+            .collect();
+        let n = (1..=99).find(|n| !used.contains(n)).unwrap_or(1);
+        let tty = format!("{}{:02}", prefix, n);
         list.sessions.push(SessionEntry {
             tty: tty.clone(),
             user: String::new(),
