@@ -777,6 +777,251 @@ fn days_to_ymd(days: i64) -> (i32, u32, u32) {
 }
 
 // ===========================================================================
+// UserRegistry — persistent user database (shared by all BBS apps)
+// ===========================================================================
+
+/// User category. 15 = sysop (full privileges), matching CS/2's 4-bit field.
+pub const CAT_SYSOP: u8 = 15;
+
+#[derive(Clone, Debug, Default)]
+pub struct UserRecord {
+    pub username: String,
+    pub password: String,
+    pub usernumber: u64,
+    pub nombre: String,
+    pub categoria: u8,
+    pub last_login: u64,
+    pub login_count: u64,
+    pub masculino: bool,
+    pub show_in_list: bool,
+    pub show_in_who: bool,
+    pub receive_mail: bool,
+}
+
+impl UserRecord {
+    pub fn is_sysop(&self) -> bool {
+        self.categoria == CAT_SYSOP
+    }
+}
+
+#[derive(Clone)]
+pub struct UserRegistry {
+    inner: Arc<Mutex<UserState>>,
+    data_dir: PathBuf,
+}
+
+struct UserState {
+    /// Cache of username → usernumber for quick lookups.
+    name_index: HashMap<String, u64>,
+    /// Next usernumber to assign.
+    next_number: u64,
+}
+
+impl UserRegistry {
+    pub fn new(data_dir: PathBuf) -> Self {
+        let users_dir = data_dir.join("users");
+        let _ = std::fs::create_dir_all(&users_dir);
+
+        let mut name_index = HashMap::new();
+        let mut max_number = 0u64;
+
+        // Scan existing user files to build the index
+        if let Ok(entries) = std::fs::read_dir(&users_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("usr") {
+                    continue;
+                }
+                if let Some(record) = Self::read_record(&path) {
+                    name_index.insert(record.username.to_uppercase(), record.usernumber);
+                    if record.usernumber > max_number {
+                        max_number = record.usernumber;
+                    }
+                }
+            }
+        }
+
+        Self {
+            inner: Arc::new(Mutex::new(UserState {
+                name_index,
+                next_number: max_number + 1,
+            })),
+            data_dir,
+        }
+    }
+
+    fn users_dir(&self) -> PathBuf {
+        self.data_dir.join("users")
+    }
+
+    fn user_path(&self, username: &str) -> PathBuf {
+        self.users_dir().join(format!("{}.usr", username.to_uppercase()))
+    }
+
+    fn read_record(path: &PathBuf) -> Option<UserRecord> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let mut rec = UserRecord::default();
+        for line in content.lines() {
+            if let Some((key, val)) = line.split_once('=') {
+                match key {
+                    "username" => rec.username = val.to_string(),
+                    "password" => rec.password = val.to_string(),
+                    "usernumber" => rec.usernumber = val.parse().unwrap_or(0),
+                    "nombre" => rec.nombre = val.to_string(),
+                    "categoria" => rec.categoria = val.parse().unwrap_or(0),
+                    "last_login" => rec.last_login = val.parse().unwrap_or(0),
+                    "login_count" => rec.login_count = val.parse().unwrap_or(0),
+                    "masculino" => rec.masculino = val == "1",
+                    "show_in_list" => rec.show_in_list = val == "1",
+                    "show_in_who" => rec.show_in_who = val == "1",
+                    "receive_mail" => rec.receive_mail = val == "1",
+                    _ => {}
+                }
+            }
+        }
+        Some(rec)
+    }
+
+    fn write_record(&self, rec: &UserRecord) -> std::io::Result<()> {
+        let path = self.user_path(&rec.username);
+        let mut content = String::new();
+        content.push_str(&format!("username={}\n", rec.username));
+        content.push_str(&format!("password={}\n", rec.password));
+        content.push_str(&format!("usernumber={}\n", rec.usernumber));
+        content.push_str(&format!("nombre={}\n", rec.nombre));
+        content.push_str(&format!("categoria={}\n", rec.categoria));
+        content.push_str(&format!("last_login={}\n", rec.last_login));
+        content.push_str(&format!("login_count={}\n", rec.login_count));
+        content.push_str(&format!("masculino={}\n", if rec.masculino { 1 } else { 0 }));
+        content.push_str(&format!("show_in_list={}\n", if rec.show_in_list { 1 } else { 0 }));
+        content.push_str(&format!("show_in_who={}\n", if rec.show_in_who { 1 } else { 0 }));
+        content.push_str(&format!("receive_mail={}\n", if rec.receive_mail { 1 } else { 0 }));
+        std::fs::write(&path, content)
+    }
+
+    /// Create a new user. Returns the assigned usernumber.
+    /// Fails if the user already exists.
+    pub fn create(&self, username: &str, password: &str) -> std::io::Result<u64> {
+        let upper = username.to_uppercase();
+        let mut state = self.inner.lock().unwrap();
+        if state.name_index.contains_key(&upper) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "user already exists",
+            ));
+        }
+        let number = state.next_number;
+        state.next_number += 1;
+        state.name_index.insert(upper.clone(), number);
+        drop(state);
+
+        let rec = UserRecord {
+            username: upper,
+            password: password.to_uppercase(),
+            usernumber: number,
+            nombre: String::new(),
+            categoria: 0,
+            last_login: 0,
+            login_count: 0,
+            masculino: true,
+            show_in_list: true,
+            show_in_who: true,
+            receive_mail: true,
+        };
+        self.write_record(&rec)?;
+        Ok(number)
+    }
+
+    /// Verify a username/password combination.
+    pub fn verify(&self, username: &str, password: &str) -> bool {
+        match self.get(username) {
+            Some(rec) => rec.password == password.to_uppercase(),
+            None => false,
+        }
+    }
+
+    /// Check if a user exists (case-insensitive).
+    pub fn exists(&self, username: &str) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.name_index.contains_key(&username.to_uppercase())
+    }
+
+    /// Get a user record by username (case-insensitive).
+    pub fn get(&self, username: &str) -> Option<UserRecord> {
+        let state = self.inner.lock().unwrap();
+        let _number = state.name_index.get(&username.to_uppercase())?;
+        drop(state);
+        let path = self.user_path(username);
+        Self::read_record(&path)
+    }
+
+    /// Get a user record by usernumber.
+    pub fn get_by_number(&self, usernumber: u64) -> Option<UserRecord> {
+        let state = self.inner.lock().unwrap();
+        let username = state
+            .name_index
+            .iter()
+            .find(|&(_, &n)| n == usernumber)
+            .map(|(k, _)| k.clone())?;
+        drop(state);
+        let path = self.user_path(&username);
+        Self::read_record(&path)
+    }
+
+    /// Update a user record (e.g. password change, profile edit).
+    pub fn update(&self, rec: &UserRecord) -> std::io::Result<()> {
+        self.write_record(rec)
+    }
+
+    /// Change a user's password.
+    pub fn set_password(&self, username: &str, password: &str) -> std::io::Result<()> {
+        let mut rec = self.get(username).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "user not found")
+        })?;
+        rec.password = password.to_uppercase();
+        self.update(&rec)
+    }
+
+    /// Update last_login timestamp and increment login_count.
+    pub fn touch_login(&self, username: &str) {
+        if let Some(mut rec) = self.get(username) {
+            rec.last_login = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            rec.login_count += 1;
+            let _ = self.update(&rec);
+        }
+    }
+
+    /// Check if a user is a sysop (categoria == 15).
+    pub fn is_sysop(&self, username: &str) -> bool {
+        self.get(username).map(|r| r.is_sysop()).unwrap_or(false)
+    }
+
+    /// List all users.
+    pub fn list_all(&self) -> Vec<UserRecord> {
+        let state = self.inner.lock().unwrap();
+        let names: Vec<String> = state.name_index.keys().cloned().collect();
+        drop(state);
+        let mut records = Vec::new();
+        for name in &names {
+            if let Some(rec) = self.get(name) {
+                records.push(rec);
+            }
+        }
+        records.sort_by_key(|r| r.usernumber);
+        records
+    }
+
+    /// Total user count.
+    pub fn count(&self) -> u64 {
+        let state = self.inner.lock().unwrap();
+        state.name_index.len() as u64
+    }
+}
+
+// ===========================================================================
 // BbsContext — everything passed to a Bbs session on creation
 // ===========================================================================
 
@@ -787,6 +1032,7 @@ pub struct BbsContext {
     pub registry: SessionRegistry,
     pub teleconf: TeleconfRegistry,
     pub conf: ConfRegistry,
+    pub users: UserRegistry,
     pub data_dir: PathBuf,
 }
 
@@ -858,11 +1104,13 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
     let registry = SessionRegistry::new();
     let teleconf = TeleconfRegistry::new(data_dir.clone());
     let conf = ConfRegistry::new(data_dir.clone());
+    let users = UserRegistry::new(data_dir.clone());
 
     let ws_state = WsState {
         registry: registry.clone(),
         teleconf: teleconf.clone(),
         conf: conf.clone(),
+        users: users.clone(),
         data_dir: data_dir.clone(),
     };
 
@@ -897,6 +1145,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
         let reg = registry.clone();
         let tel = teleconf.clone();
         let cnf = conf.clone();
+        let usr = users.clone();
         let dd = data_dir.clone();
         tokio::spawn(async move {
             let mut peek_buf = [0u8; 16];
@@ -908,7 +1157,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
             if is_http {
                 let _ = tx.send((stream, peer)).await;
             } else {
-                handle_telnet::<B>(stream, reg, tel, cnf, dd).await;
+                handle_telnet::<B>(stream, reg, tel, cnf, usr, dd).await;
             }
         });
     }
@@ -938,6 +1187,7 @@ async fn handle_telnet<B: Bbs>(
     registry: SessionRegistry,
     teleconf: TeleconfRegistry,
     conf: ConfRegistry,
+    users: UserRegistry,
     data_dir: PathBuf,
 ) {
     let tty = registry.register(Protocol::Telnet);
@@ -951,6 +1201,7 @@ async fn handle_telnet<B: Bbs>(
         registry: registry.clone(),
         teleconf: teleconf.clone(),
         conf: conf.clone(),
+        users: users.clone(),
         data_dir: data_dir.clone(),
     };
     let mut bbs = B::new(ctx);
@@ -1043,6 +1294,7 @@ struct WsState {
     registry: SessionRegistry,
     teleconf: TeleconfRegistry,
     conf: ConfRegistry,
+    users: UserRegistry,
     data_dir: PathBuf,
 }
 
@@ -1062,6 +1314,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
         registry: state.registry.clone(),
         teleconf: state.teleconf.clone(),
         conf: state.conf.clone(),
+        users: state.users.clone(),
         data_dir: state.data_dir.clone(),
     };
     let mut bbs = B::new(ctx);
