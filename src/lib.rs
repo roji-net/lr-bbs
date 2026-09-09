@@ -1476,17 +1476,9 @@ pub fn main<B: Bbs>() {
 }
 
 pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) {
-    // Bind to IPv6 dual-stack (::) so both IPv4 and IPv6 clients can connect.
-    // Some Nomad setups advertise IPv6 addresses for health checks.
-    let v6_addr = format!("[::]:{port}");
-    let v4_addr = format!("0.0.0.0:{port}");
-    let (listener, addr) = match TcpListener::bind(&v6_addr).await {
-        Ok(l) => (l, v6_addr),
-        Err(_) => {
-            tracing::warn!("IPv6 dual-stack bind failed, falling back to {v4_addr}");
-            (TcpListener::bind(&v4_addr).await.unwrap(), v4_addr)
-        }
-    };
+    // Bind to IPv4 only — the homelab has IPv6 disabled locally.
+    let addr = format!("0.0.0.0:{port}");
+    let listener = TcpListener::bind(&addr).await.unwrap();
     tracing::info!("{} BBS server listening on {}", B::name(), addr);
 
     // Create data directories
