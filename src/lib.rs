@@ -1066,7 +1066,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
 
     let banner = bbs.read();
     if !banner.is_empty() {
-        let _ = socket.send(Message::Binary(Bytes::from(banner))).await;
+        let _ = socket.send(Message::Binary(Bytes::from(lf_to_crlf(&banner)))).await;
     }
 
     loop {
@@ -1083,7 +1083,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                         bbs.write(&input);
                         let output = bbs.read();
                         if !output.is_empty() {
-                            if socket.send(Message::Binary(Bytes::from(output))).await.is_err() {
+                            if socket.send(Message::Binary(Bytes::from(lf_to_crlf(&output)))).await.is_err() {
                                 break;
                             }
                         }
@@ -1104,7 +1104,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                 bbs.poll();
                 let output = bbs.read();
                 if !output.is_empty() {
-                    if socket.send(Message::Binary(Bytes::from(output))).await.is_err() {
+                    if socket.send(Message::Binary(Bytes::from(lf_to_crlf(&output)))).await.is_err() {
                         break;
                     }
                 }
