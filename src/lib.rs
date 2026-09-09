@@ -741,7 +741,7 @@ impl ConfRegistry {
 
 /// Format a Unix timestamp as (date, time) in dd/mm/yy hh:mm:ss format
 /// (matching CS/1's convention).
-fn format_datetime(ts: u64) -> (String, String) {
+pub fn format_datetime(ts: u64) -> (String, String) {
     // Simple civil time calculation (no external chrono dep)
     let secs = ts as i64;
     let days = secs / 86400;
