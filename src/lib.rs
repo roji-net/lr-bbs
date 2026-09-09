@@ -140,6 +140,13 @@ pub struct SessionEntry {
     pub in_teleconf: bool,
 }
 
+/// An async notification queued for a connected user (e.g. "new mail").
+#[derive(Clone)]
+pub struct UserNotification {
+    pub user: String,
+    pub text: String,
+}
+
 /// Shared, thread-safe registry of all active sessions.
 #[derive(Clone)]
 pub struct SessionRegistry {
@@ -148,6 +155,7 @@ pub struct SessionRegistry {
 
 struct SessionList {
     sessions: Vec<SessionEntry>,
+    notifications: Vec<UserNotification>,
 }
 
 impl SessionRegistry {
@@ -155,6 +163,7 @@ impl SessionRegistry {
         SessionRegistry {
             inner: Arc::new(Mutex::new(SessionList {
                 sessions: Vec::new(),
+                notifications: Vec::new(),
             })),
         }
     }
@@ -207,6 +216,40 @@ impl SessionRegistry {
 
     pub fn list(&self) -> Vec<SessionEntry> {
         self.inner.lock().unwrap().sessions.clone()
+    }
+
+    /// Check if a user is currently connected (and not busy in teleconf).
+    pub fn is_online(&self, user: &str) -> bool {
+        let list = self.inner.lock().unwrap();
+        list.sessions
+            .iter()
+            .any(|s| s.user.eq_ignore_ascii_case(user) && !s.in_teleconf)
+    }
+
+    /// Queue an async notification for a connected user.
+    /// The notification will be drained by the recipient's poll() loop.
+    pub fn notify(&self, user: &str, text: &str) {
+        let mut list = self.inner.lock().unwrap();
+        list.notifications.push(UserNotification {
+            user: user.to_uppercase(),
+            text: text.to_string(),
+        });
+    }
+
+    /// Drain pending notifications for the given user.
+    pub fn drain_notifications(&self, user: &str) -> Vec<String> {
+        let mut list = self.inner.lock().unwrap();
+        let upper = user.to_uppercase();
+        let mut result = Vec::new();
+        list.notifications.retain(|n| {
+            if n.user == upper {
+                result.push(n.text.clone());
+                false
+            } else {
+                true
+            }
+        });
+        result
     }
 }
 
