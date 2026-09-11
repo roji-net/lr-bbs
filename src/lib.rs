@@ -1743,6 +1743,17 @@ impl Editor {
         self.max_len = max_len;
     }
 
+    /// Pre-fill the buffer with text and position cursor at end.
+    /// The caller is responsible for also echoing the text to the
+    /// terminal if needed (e.g., as part of a prompt).
+    pub fn set_text(&mut self, text: &[u8]) {
+        self.buf.clear();
+        let limit = if self.max_len > 0 { self.max_len } else { text.len() };
+        self.buf.extend_from_slice(&text[..text.len().min(limit)]);
+        self.cursor = self.buf.len();
+        self.esc.clear();
+    }
+
     pub fn take(&mut self) -> Vec<u8> {
         self.cursor = 0;
         self.esc.clear();
