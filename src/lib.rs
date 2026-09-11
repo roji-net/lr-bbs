@@ -975,6 +975,7 @@ impl UserRegistry {
         let mut max_number = 0u64;
 
         // Scan existing user files to build the index
+        let mut count = 0;
         if let Ok(entries) = std::fs::read_dir(&users_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -986,9 +987,11 @@ impl UserRegistry {
                     if record.usernumber > max_number {
                         max_number = record.usernumber;
                     }
+                    count += 1;
                 }
             }
         }
+        tracing::info!("UserRegistry: loaded {} user(s) from {}", count, users_dir.display());
 
         Self {
             inner: Arc::new(Mutex::new(UserState {
@@ -1008,7 +1011,13 @@ impl UserRegistry {
     }
 
     fn read_record(path: &PathBuf) -> Option<UserRecord> {
-        let content = std::fs::read_to_string(path).ok()?;
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("read_record: failed to read {}: {}", path.display(), e);
+                return None;
+            }
+        };
         let mut rec = UserRecord::default();
         for line in content.lines() {
             if let Some((key, val)) = line.split_once('=') {
@@ -1095,25 +1104,59 @@ impl UserRegistry {
 
     /// Verify a username/password combination.
     pub fn verify(&self, username: &str, password: &str) -> bool {
+        let upper_user = username.to_uppercase();
+        let upper_pass = password.to_uppercase();
         match self.get(username) {
-            Some(rec) => rec.password == password.to_uppercase(),
-            None => false,
+            Some(rec) => {
+                let ok = rec.password == upper_pass;
+                if !ok {
+                    tracing::debug!(
+                        "verify: user '{}' password mismatch (expected len={}, got len={})",
+                        upper_user,
+                        rec.password.len(),
+                        upper_pass.len()
+                    );
+                }
+                ok
+            }
+            None => {
+                tracing::debug!("verify: user '{}' not found", upper_user);
+                false
+            }
         }
     }
 
     /// Check if a user exists (case-insensitive).
     pub fn exists(&self, username: &str) -> bool {
+        let upper = username.to_uppercase();
         let state = self.inner.lock().unwrap();
-        state.name_index.contains_key(&username.to_uppercase())
+        let exists = state.name_index.contains_key(&upper);
+        if !exists {
+            tracing::debug!("exists: user '{}' not in index", upper);
+        }
+        exists
     }
 
     /// Get a user record by username (case-insensitive).
     pub fn get(&self, username: &str) -> Option<UserRecord> {
+        let upper = username.to_uppercase();
         let state = self.inner.lock().unwrap();
-        let _number = state.name_index.get(&username.to_uppercase())?;
+        let number = match state.name_index.get(&upper) {
+            Some(n) => *n,
+            None => {
+                tracing::debug!("get: user '{}' not in index", upper);
+                return None;
+            }
+        };
         drop(state);
-        let path = self.user_path(username);
-        Self::read_record(&path)
+        let path = self.user_path(&upper);
+        match Self::read_record(&path) {
+            Some(rec) => Some(rec),
+            None => {
+                tracing::warn!("get: user '{}' found in index (#{}) but file unreadable: {}", upper, number, path.display());
+                None
+            }
+        }
     }
 
     /// Get a user record by usernumber.
@@ -1622,7 +1665,7 @@ pub enum InputMode {
     Normal,
     /// Username/login: echo uppercase, accept only [A-Za-z0-9_-].
     Username,
-    /// Password: no echo at all, accept only [A-Za-z0-9_-].
+    /// Password: no echo at all, accept any printable ASCII.
     Password,
 }
 
@@ -1630,8 +1673,8 @@ impl InputMode {
     /// Whether a byte is accepted in this mode.
     fn allows(self, b: u8) -> bool {
         match self {
-            InputMode::Normal => (0x20..=0x7E).contains(&b),
-            InputMode::Username | InputMode::Password => {
+            InputMode::Normal | InputMode::Password => (0x20..=0x7E).contains(&b),
+            InputMode::Username => {
                 b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
             }
         }
