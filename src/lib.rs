@@ -215,7 +215,9 @@ impl SessionRegistry {
     }
 
     pub fn list(&self) -> Vec<SessionEntry> {
-        self.inner.lock().unwrap().sessions.clone()
+        let mut sessions = self.inner.lock().unwrap().sessions.clone();
+        sessions.sort_by(|a, b| a.tty.cmp(&b.tty));
+        sessions
     }
 
     /// Check if a user is currently connected (and not busy in teleconf).
