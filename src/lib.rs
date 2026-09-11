@@ -393,6 +393,9 @@ pub struct ConfMessageHeader {
     pub date: String,
     pub time: String,
     pub subject: String,
+    /// Link count: how many mails reference this message.
+    /// Needed for CS/2's inclink/declink and "Links:" display.
+    pub links: u32,
 }
 
 /// A full conference message (header + body).
@@ -404,6 +407,9 @@ pub struct ConfMessage {
     pub time: String,
     pub subject: String,
     pub body: String,
+    /// Link count: how many mails reference this message.
+    /// Needed for CS/2's inclink/declink and "Links:" display.
+    pub links: u32,
 }
 
 /// Per-user state for a conference area.
@@ -462,6 +468,12 @@ impl ConfRegistry {
 
     fn idx_path(&self, area: &str) -> PathBuf {
         self.conf_dir().join(format!("{area}.idx"))
+    }
+
+    /// Link count file: one u32 per line, indexed by msgno-1.
+    /// Needed for CS/2's inclink/declink. Absent file = all zeros.
+    fn lnk_path(&self, area: &str) -> PathBuf {
+        self.conf_dir().join(format!("{area}.lnk"))
     }
 
     fn cinfo_path(&self, user: &str) -> PathBuf {
@@ -625,6 +637,7 @@ impl ConfRegistry {
             time: header_time,
             subject: header_subject,
             body: body_lines.join("\n"),
+            links: self.read_links(area, msgno),
         })
     }
 
@@ -687,6 +700,7 @@ impl ConfRegistry {
             date: header_date,
             time: header_time,
             subject: header_subject,
+            links: self.read_links(area, msgno),
         })
     }
 
@@ -701,6 +715,86 @@ impl ConfRegistry {
             std::fs::write(&idx, lines.join("\n") + "\n")?;
         }
         Ok(())
+    }
+
+    // -- Link tracking (needed for CS/2) --
+
+    /// Read the link count for a message. Returns 0 if no .lnk file or
+    /// the message has no entry.
+    fn read_links(&self, area: &str, msgno: u64) -> u32 {
+        let path = self.lnk_path(area);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        content
+            .lines()
+            .nth((msgno - 1) as usize)
+            .and_then(|l| l.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Write the full link-count vector for an area (one u32 per line).
+    fn write_links(&self, area: &str, counts: &[u32]) -> std::io::Result<()> {
+        let path = self.lnk_path(area);
+        let mut content = String::new();
+        for c in counts {
+            content.push_str(&c.to_string());
+            content.push('\n');
+        }
+        std::fs::write(&path, content)
+    }
+
+    /// Increment the link count for a message (a mail now references it).
+    /// Needed for CS/2's $m_inclink. Returns the new count, or error
+    /// if the message doesn't exist.
+    pub fn inc_link(&self, area: &str, msgno: u64) -> std::io::Result<u32> {
+        if self.read_offset(area, msgno).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "message not found",
+            ));
+        }
+        let path = self.lnk_path(area);
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut counts: Vec<u32> = content
+            .lines()
+            .map(|l| l.trim().parse::<u32>().unwrap_or(0))
+            .collect();
+        let pos = (msgno - 1) as usize;
+        while counts.len() <= pos {
+            counts.push(0);
+        }
+        counts[pos] += 1;
+        self.write_links(area, &counts)?;
+        Ok(counts[pos])
+    }
+
+    /// Decrement the link count for a message (a mail referencing it was
+    /// deleted). Needed for CS/2's $m_declink. Count never goes below 0.
+    /// Returns the new count, or error if the message doesn't exist.
+    pub fn dec_link(&self, area: &str, msgno: u64) -> std::io::Result<u32> {
+        if self.read_offset(area, msgno).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "message not found",
+            ));
+        }
+        let path = self.lnk_path(area);
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut counts: Vec<u32> = content
+            .lines()
+            .map(|l| l.trim().parse::<u32>().unwrap_or(0))
+            .collect();
+        let pos = (msgno - 1) as usize;
+        while counts.len() <= pos {
+            counts.push(0);
+        }
+        if counts[pos] > 0 {
+            counts[pos] -= 1;
+        }
+        self.write_links(area, &counts)?;
+        Ok(counts[pos])
     }
 
     // -- Per-user tracking --
@@ -843,6 +937,14 @@ pub struct UserRecord {
     pub show_in_list: bool,
     pub show_in_who: bool,
     pub receive_mail: bool,
+    /// Command to execute on login (CS/2's "Login cmd"). Default empty.
+    pub login_cmd: String,
+    /// Outgoing mail sequence counter (CS/2's fromseq). Default 0.
+    pub fromseq: u64,
+    /// Folder 1 (newmail) sequence counter (CS/2's folder1seq). Default 0.
+    pub folder1seq: u64,
+    /// Folder 2 (chrono) sequence counter (CS/2's folder2seq). Default 0.
+    pub folder2seq: u64,
 }
 
 impl UserRecord {
@@ -922,6 +1024,10 @@ impl UserRegistry {
                     "show_in_list" => rec.show_in_list = val == "1",
                     "show_in_who" => rec.show_in_who = val == "1",
                     "receive_mail" => rec.receive_mail = val == "1",
+                    "login_cmd" => rec.login_cmd = val.to_string(),
+                    "fromseq" => rec.fromseq = val.parse().unwrap_or(0),
+                    "folder1seq" => rec.folder1seq = val.parse().unwrap_or(0),
+                    "folder2seq" => rec.folder2seq = val.parse().unwrap_or(0),
                     _ => {}
                 }
             }
@@ -943,6 +1049,10 @@ impl UserRegistry {
         content.push_str(&format!("show_in_list={}\n", if rec.show_in_list { 1 } else { 0 }));
         content.push_str(&format!("show_in_who={}\n", if rec.show_in_who { 1 } else { 0 }));
         content.push_str(&format!("receive_mail={}\n", if rec.receive_mail { 1 } else { 0 }));
+        content.push_str(&format!("login_cmd={}\n", rec.login_cmd));
+        content.push_str(&format!("fromseq={}\n", rec.fromseq));
+        content.push_str(&format!("folder1seq={}\n", rec.folder1seq));
+        content.push_str(&format!("folder2seq={}\n", rec.folder2seq));
         std::fs::write(&path, content)
     }
 
@@ -974,6 +1084,10 @@ impl UserRegistry {
             show_in_list: true,
             show_in_who: true,
             receive_mail: true,
+            login_cmd: String::new(),
+            fromseq: 0,
+            folder1seq: 0,
+            folder2seq: 0,
         };
         self.write_record(&rec)?;
         Ok(number)
@@ -1154,6 +1268,18 @@ pub struct MailMessage {
     pub time: String,
     pub subject: String,
     pub body: String,
+    /// Folder: 1 = newmail, 2 = chrono (CS/2). Default 1.
+    pub folder: u8,
+    /// Reference to a ConfRegistry message containing the body (CS/2).
+    /// 0 = body is inline (CS/1 style).
+    pub msgno_ref: u64,
+    /// Binary attachment number (CS/2's binno). 0 = none.
+    pub binno: u64,
+    /// Mail flags (CS/2).
+    pub confirm: bool,
+    pub reply: bool,
+    pub isforward: bool,
+    pub isreply: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1163,6 +1289,16 @@ pub struct MailHeader {
     pub date: String,
     pub time: String,
     pub subject: String,
+    /// Folder: 1 = newmail, 2 = chrono (CS/2). Default 1.
+    pub folder: u8,
+    /// Reference to a ConfRegistry message containing the body (CS/2).
+    /// 0 = body is inline (CS/1 style).
+    pub msgno_ref: u64,
+    /// Mail flags (CS/2).
+    pub confirm: bool,
+    pub reply: bool,
+    pub isforward: bool,
+    pub isreply: bool,
 }
 
 #[derive(Clone)]
@@ -1232,7 +1368,32 @@ impl MailRegistry {
 
     /// Send mail from one user to another.
     /// Returns the message number assigned, or error if recipient doesn't exist.
+    /// This is the simple (CS/1-compatible) form: body is inline, folder=1.
     pub fn send(&self, from: &str, to: &str, subject: &str, body: &str) -> std::io::Result<u64> {
+        self.send_full(
+            from, to, subject, body, 1, 0, 0, false, false, false, false,
+        )
+    }
+
+    /// Send mail with all CS/2 fields. The body is stored inline unless
+    /// `msgno_ref` is non-zero (in which case the body references a
+    /// ConfRegistry message and the caller should inc_link separately).
+    /// Returns the message number assigned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_full(
+        &self,
+        from: &str,
+        to: &str,
+        subject: &str,
+        body: &str,
+        folder: u8,
+        msgno_ref: u64,
+        binno: u64,
+        confirm: bool,
+        reply: bool,
+        isforward: bool,
+        isreply: bool,
+    ) -> std::io::Result<u64> {
         let upper_to = to.to_uppercase();
         let msgno = self.next_msgno(&upper_to);
 
@@ -1252,6 +1413,13 @@ impl MailRegistry {
         writeln!(file, "Fecha:  {}", date_str)?;
         writeln!(file, "Hora:   {}", time_str)?;
         writeln!(file, "Tema:   {}", subject)?;
+        writeln!(file, "Folder: {}", folder)?;
+        writeln!(file, "Ref:    {}", msgno_ref)?;
+        writeln!(file, "Binno:  {}", binno)?;
+        writeln!(file, "Confirm: {}", if confirm { 1 } else { 0 })?;
+        writeln!(file, "Reply:  {}", if reply { 1 } else { 0 })?;
+        writeln!(file, "Fwd:    {}", if isforward { 1 } else { 0 })?;
+        writeln!(file, "IsReply: {}", if isreply { 1 } else { 0 })?;
         writeln!(file)?;
         writeln!(file, "{}", body)?;
         writeln!(file, "---")?;
@@ -1272,6 +1440,12 @@ impl MailRegistry {
             date: String::new(),
             time: String::new(),
             subject: String::new(),
+            folder: 1,
+            msgno_ref: 0,
+            confirm: false,
+            reply: false,
+            isforward: false,
+            isreply: false,
         };
         let mut in_msg = false;
         for line in content.lines() {
@@ -1285,6 +1459,12 @@ impl MailRegistry {
                     date: String::new(),
                     time: String::new(),
                     subject: String::new(),
+                    folder: 1,
+                    msgno_ref: 0,
+                    confirm: false,
+                    reply: false,
+                    isforward: false,
+                    isreply: false,
                 };
                 in_msg = true;
             } else if in_msg {
@@ -1296,6 +1476,18 @@ impl MailRegistry {
                     current.time = val.trim().to_string();
                 } else if let Some(val) = line.strip_prefix("Tema:") {
                     current.subject = val.trim().to_string();
+                } else if let Some(val) = line.strip_prefix("Folder:") {
+                    current.folder = val.trim().parse().unwrap_or(1);
+                } else if let Some(val) = line.strip_prefix("Ref:") {
+                    current.msgno_ref = val.trim().parse().unwrap_or(0);
+                } else if let Some(val) = line.strip_prefix("Confirm:") {
+                    current.confirm = val.trim() == "1";
+                } else if let Some(val) = line.strip_prefix("Reply:") {
+                    current.reply = val.trim() == "1";
+                } else if let Some(val) = line.strip_prefix("Fwd:") {
+                    current.isforward = val.trim() == "1";
+                } else if let Some(val) = line.strip_prefix("IsReply:") {
+                    current.isreply = val.trim() == "1";
                 } else if line == "---" {
                     if current.msgno > 0 {
                         headers.push(current.clone());
@@ -1319,6 +1511,13 @@ impl MailRegistry {
             time: String::new(),
             subject: String::new(),
             body: String::new(),
+            folder: 1,
+            msgno_ref: 0,
+            binno: 0,
+            confirm: false,
+            reply: false,
+            isforward: false,
+            isreply: false,
         };
         let mut body_lines = Vec::new();
         let mut in_body = false;
@@ -1350,6 +1549,20 @@ impl MailRegistry {
                         msg.time = val.trim().to_string();
                     } else if let Some(val) = line.strip_prefix("Tema:") {
                         msg.subject = val.trim().to_string();
+                    } else if let Some(val) = line.strip_prefix("Folder:") {
+                        msg.folder = val.trim().parse().unwrap_or(1);
+                    } else if let Some(val) = line.strip_prefix("Ref:") {
+                        msg.msgno_ref = val.trim().parse().unwrap_or(0);
+                    } else if let Some(val) = line.strip_prefix("Binno:") {
+                        msg.binno = val.trim().parse().unwrap_or(0);
+                    } else if let Some(val) = line.strip_prefix("Confirm:") {
+                        msg.confirm = val.trim() == "1";
+                    } else if let Some(val) = line.strip_prefix("Reply:") {
+                        msg.reply = val.trim() == "1";
+                    } else if let Some(val) = line.strip_prefix("Fwd:") {
+                        msg.isforward = val.trim() == "1";
+                    } else if let Some(val) = line.strip_prefix("IsReply:") {
+                        msg.isreply = val.trim() == "1";
                     } else if line.is_empty() {
                         in_body = true;
                     }
