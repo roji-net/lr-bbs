@@ -1611,6 +1611,416 @@ impl MailRegistry {
 }
 
 // ===========================================================================
+// Editor — shared inline line editor with char-mode, echo/filter/mode
+// ===========================================================================
+
+/// Input mode controls echo behavior and character filtering.
+/// Shared by all BBS implementations (CS/1, CS/2, etc.).
+#[derive(Clone, Copy, PartialEq)]
+pub enum InputMode {
+    /// Normal prompt: echo visible ASCII as-is.
+    Normal,
+    /// Username/login: echo uppercase, accept only [A-Za-z0-9_-].
+    Username,
+    /// Password: no echo at all, accept only [A-Za-z0-9_-].
+    Password,
+}
+
+impl InputMode {
+    /// Whether a byte is accepted in this mode.
+    fn allows(self, b: u8) -> bool {
+        match self {
+            InputMode::Normal => (0x20..=0x7E).contains(&b),
+            InputMode::Username | InputMode::Password => {
+                b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+            }
+        }
+    }
+
+    /// Whether typed characters should be echoed.
+    fn echoes(self) -> bool {
+        self != InputMode::Password
+    }
+
+    /// Whether typed characters should be uppercased (for both echo and storage).
+    fn uppercases(self) -> bool {
+        self != InputMode::Normal
+    }
+}
+
+/// Inline line editor with cursor movement and ANSI escape parsing.
+///
+/// The editor owns the input buffer and a cursor position. It is fed raw
+/// bytes (already stripped of Telnet IAC by the transport) and emits the
+/// terminal control bytes needed to reflect edits back to the user.
+///
+/// Supported keys:
+///   - printable ASCII (0x20..0x7E)  -> insert at cursor
+///   - BS (0x08) / DEL (0x7F)         -> delete char left of cursor
+///   - CR (0x0D) / LF (0x0A)          -> submit (handled by caller)
+///   - ESC [ C / ESC O C sequences   -> arrows / home / end / delete
+///
+/// The editor is intentionally minimal: no history, no kill ring, no
+/// word movement. Just enough for a character-mode BBS prompt.
+pub struct Editor {
+    /// Input bytes (visible ASCII only).
+    buf: Vec<u8>,
+    /// Cursor position (byte index into `buf`).
+    cursor: usize,
+    /// Partial escape-sequence accumulator.
+    esc: Vec<u8>,
+    /// Current input mode (echo/filter behavior).
+    mode: InputMode,
+    /// Maximum input length (0 = unlimited). Extra chars are silently
+    /// dropped; backspace still works to delete within the limit.
+    max_len: usize,
+}
+
+impl Editor {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            cursor: 0,
+            esc: Vec::new(),
+            mode: InputMode::Normal,
+            max_len: 0,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: InputMode) {
+        self.mode = mode;
+        self.max_len = match mode {
+            InputMode::Normal => 0,
+            InputMode::Username | InputMode::Password => 15,
+        };
+    }
+
+    /// Override the maximum input length (0 = unlimited).
+    pub fn set_max_len(&mut self, max_len: usize) {
+        self.max_len = max_len;
+    }
+
+    pub fn take(&mut self) -> Vec<u8> {
+        self.cursor = 0;
+        self.esc.clear();
+        std::mem::take(&mut self.buf)
+    }
+
+    /// Feed one byte. Returns bytes to send to the terminal to reflect the
+    /// edit (echo, cursor moves, redraws). A returned `true` in the
+    /// second element of the tuple signals that Enter was pressed and the
+    /// caller should process the line; the line is also left in `buf` so
+    /// the caller can `take()` it.
+    pub fn feed(&mut self, b: u8) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+
+        // If we are mid-escape, accumulate.
+        if !self.esc.is_empty() {
+            self.esc.push(b);
+            // After ESC, the second byte selects the sequence type:
+            //   ESC [  -> CSI:  accumulate params (0x30..=0x3F) until
+            //                       a final byte (0x40..=0x7E).
+            //   ESC O  -> SS3:  next byte is the final.
+            //   ESC <x> -> 2-byte escape: handled immediately.
+            if self.esc.len() == 2 {
+                match b {
+                    b'[' => return (out, false), // CSI introducer, keep accumulating
+                    b'O' => return (out, false), // SS3 introducer, keep accumulating
+                    _ => {
+                        // 2-byte escape (e.g. ESC c reset). We don't handle
+                        // any of these specially, so just discard.
+                        self.esc.clear();
+                        return (out, false);
+                    }
+                }
+            }
+            // esc.len() >= 3
+            if self.esc.len() == 3 && self.esc[1] == b'O' {
+                // SS3: ESC O <final> — complete now.
+                self.handle_escape(&self.esc.clone(), &mut out);
+                self.esc.clear();
+                return (out, false);
+            }
+            // CSI: ESC [ <params...> <final>
+            // Final byte range: 0x40..=0x7E. Parameter bytes: 0x30..=0x3F.
+            let is_final = (0x40..=0x7E).contains(&b);
+            if is_final {
+                self.handle_escape(&self.esc.clone(), &mut out);
+                self.esc.clear();
+                return (out, false);
+            }
+            // Keep accumulating parameters.
+            if self.esc.len() > 8 {
+                self.esc.clear();
+            }
+            return (out, false);
+        }
+
+        match b {
+            0x1B => {
+                // ESC — start of a possible escape sequence.
+                self.esc.push(b);
+            }
+            0x0A | 0x0D => {
+                // Enter: move to end of line, then newline.
+                if self.cursor < self.buf.len() {
+                    let steps = self.buf.len() - self.cursor;
+                    out.extend_from_slice(format!("\x1B[{}C", steps).as_bytes());
+                    self.cursor = self.buf.len();
+                }
+                out.push(b'\n');
+                return (out, true);
+            }
+            0x08 | 0x7F => {
+                self.backspace(&mut out);
+            }
+            0x15 => {
+                // ^U — kill to start (nice-to-have, common in line editors)
+                self.kill_to_start(&mut out);
+            }
+            0x17 => {
+                // ^W — delete previous word
+                self.delete_word_back(&mut out);
+            }
+            0x01 => {
+                // ^A — home
+                self.move_cursor_home(&mut out);
+            }
+            0x05 => {
+                // ^E — end
+                self.move_cursor_end(&mut out);
+            }
+            0x02 => {
+                // ^B — left
+                self.move_cursor_left(&mut out);
+            }
+            0x06 => {
+                // ^F — right
+                self.move_cursor_right(&mut out);
+            }
+            0x04 => {
+                // ^D — delete right (EOF when empty is ignored here)
+                self.delete_right(&mut out);
+            }
+            0x0B => {
+                // ^K — kill to end
+                self.kill_to_end(&mut out);
+            }
+            c if (0x20..=0x7E).contains(&c) => {
+                self.insert_char(c, &mut out);
+            }
+            _ => {
+                // Drop other control bytes.
+            }
+        }
+        // In Password mode, suppress all echo (including cursor moves,
+        // backspaces, etc.) so the user sees nothing while typing.
+        if !self.mode.echoes() {
+            out.clear();
+        }
+        (out, false)
+    }
+
+    /// Dispatch a complete escape sequence (including the leading ESC).
+    fn handle_escape(&mut self, seq: &[u8], out: &mut Vec<u8>) {
+        if seq.len() < 3 {
+            return;
+        }
+        match seq[1] {
+            b'[' => {
+                // CSI: ESC [ <params> <final>
+                let final_byte = seq[seq.len() - 1];
+                // Extract the parameter string (bytes between [ and final).
+                let params = &seq[2..seq.len() - 1];
+                let param_str = std::str::from_utf8(params).unwrap_or("");
+                match final_byte {
+                    b'A' => {} // up (ignored)
+                    b'B' => {} // down (ignored)
+                    b'C' => self.move_cursor_right(out),
+                    b'D' => self.move_cursor_left(out),
+                    b'H' => self.move_cursor_home(out),
+                    b'F' => self.move_cursor_end(out),
+                    b'~' => {
+                        // Numeric parameter selects the key.
+                        let n: u32 = param_str.split(';').next().unwrap_or("").parse().unwrap_or(0);
+                        match n {
+                            1 | 7 => self.move_cursor_home(out),
+                            4 | 8 => self.move_cursor_end(out),
+                            3 => self.delete_right(out),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            b'O' => {
+                // SS3: ESC O <final>
+                if seq.len() >= 3 {
+                    match seq[2] {
+                        b'C' => self.move_cursor_right(out),
+                        b'D' => self.move_cursor_left(out),
+                        b'H' => self.move_cursor_home(out),
+                        b'F' => self.move_cursor_end(out),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_char(&mut self, c: u8, out: &mut Vec<u8>) {
+        // Filter based on input mode.
+        if !self.mode.allows(c) {
+            return;
+        }
+        // Enforce maximum length: silently drop extra chars.
+        if self.max_len > 0 && self.buf.len() >= self.max_len {
+            return;
+        }
+        // Uppercase for Username/Password modes (stored and echoed).
+        let stored = if self.mode.uppercases() {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        };
+        self.buf.insert(self.cursor, stored);
+        self.cursor += 1;
+        // Echo: print the char, then redraw the tail and move back.
+        out.push(stored);
+        let tail = &self.buf[self.cursor..];
+        if !tail.is_empty() {
+            out.extend_from_slice(tail);
+            // Move cursor back to the inserted position.
+            out.extend_from_slice(format!("\x1B[{}D", tail.len()).as_bytes());
+        }
+    }
+
+    fn backspace(&mut self, out: &mut Vec<u8>) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor -= 1;
+        self.buf.remove(self.cursor);
+        // BS, space, BS to erase the glyph, then redraw tail and reposition.
+        out.extend_from_slice(b"\x08");
+        let tail = &self.buf[self.cursor..];
+        out.extend_from_slice(tail);
+        out.push(b' ');
+        // Now cursor is at len+1; move back to self.cursor.
+        let back = tail.len() + 1;
+        out.extend_from_slice(format!("\x1B[{}D", back).as_bytes());
+    }
+
+    fn delete_right(&mut self, out: &mut Vec<u8>) {
+        if self.cursor >= self.buf.len() {
+            return;
+        }
+        self.buf.remove(self.cursor);
+        let tail = &self.buf[self.cursor..];
+        out.extend_from_slice(tail);
+        out.push(b' ');
+        let back = tail.len() + 1;
+        out.extend_from_slice(format!("\x1B[{}D", back).as_bytes());
+    }
+
+    fn move_cursor_left(&mut self, out: &mut Vec<u8>) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor -= 1;
+        out.extend_from_slice(b"\x1B[D");
+    }
+
+    fn move_cursor_right(&mut self, out: &mut Vec<u8>) {
+        if self.cursor >= self.buf.len() {
+            return;
+        }
+        self.cursor += 1;
+        out.extend_from_slice(b"\x1B[C");
+    }
+
+    fn move_cursor_home(&mut self, out: &mut Vec<u8>) {
+        if self.cursor == 0 {
+            return;
+        }
+        let steps = self.cursor;
+        out.extend_from_slice(format!("\x1B[{}D", steps).as_bytes());
+        self.cursor = 0;
+    }
+
+    fn move_cursor_end(&mut self, out: &mut Vec<u8>) {
+        if self.cursor >= self.buf.len() {
+            return;
+        }
+        let steps = self.buf.len() - self.cursor;
+        out.extend_from_slice(format!("\x1B[{}C", steps).as_bytes());
+        self.cursor = self.buf.len();
+    }
+
+    fn kill_to_start(&mut self, out: &mut Vec<u8>) {
+        if self.cursor == 0 {
+            return;
+        }
+        let killed = self.cursor;
+        self.buf.drain(0..killed);
+        self.cursor = 0;
+        // Move home, clear to end of line.
+        out.extend_from_slice(b"\r\x1B[2K");
+    }
+
+    fn kill_to_end(&mut self, out: &mut Vec<u8>) {
+        if self.cursor >= self.buf.len() {
+            return;
+        }
+        self.buf.truncate(self.cursor);
+        out.extend_from_slice(b"\x1B[K");
+    }
+
+    fn delete_word_back(&mut self, out: &mut Vec<u8>) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut start = self.cursor;
+        while start > 0 && self.buf[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !self.buf[start - 1].is_ascii_whitespace() {
+            start -= 1;
+        }
+        let removed = self.cursor - start;
+        self.buf.drain(start..self.cursor);
+        self.cursor = start;
+        // Move back `removed`, redraw tail, clear rest.
+        out.extend_from_slice(format!("\x1B[{}D", removed).as_bytes());
+        let tail = &self.buf[self.cursor..];
+        out.extend_from_slice(tail);
+        out.extend_from_slice(b"\x1B[K");
+        let back = tail.len();
+        if back > 0 {
+            out.extend_from_slice(format!("\x1B[{}D", back).as_bytes());
+        }
+    }
+
+    /// Render the prompt + current buffer, leaving the cursor at its logical
+    /// position. Used after an asynchronous interrupt clears the line.
+    pub fn render_with_prompt(&self, prompt: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(prompt);
+        out.extend_from_slice(&self.buf);
+        if self.cursor < self.buf.len() {
+            let back = self.buf.len() - self.cursor;
+            out.extend_from_slice(format!("\x1B[{}D", back).as_bytes());
+        }
+    }
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ===========================================================================
 // BbsContext — everything passed to a Bbs session on creation
 // ===========================================================================
 
