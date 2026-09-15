@@ -38,10 +38,14 @@ use tokio::time::timeout;
 /// Poll interval for async events (teleconf messages from other sessions).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Idle timeout: disconnect sessions that send no data after the banner.
+/// Probe timeout: disconnect sessions that never send any data.
 /// Health checks (HAProxy/Nomad TCP probes) open connections without
 /// sending data; this prevents them from accumulating as zombie sessions.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Idle timeout once the user has sent at least one byte: real sessions
+/// get a generous limit so reading long messages doesn't drop them.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Max messages kept in the in-memory ring per channel.
 const RING_SIZE: usize = 200;
@@ -2287,6 +2291,7 @@ async fn handle_telnet<B: Bbs>(
 
     let mut buf = [0u8; 1024];
     let mut last_input = tokio::time::Instant::now();
+    let mut got_input = false;
     loop {
         tokio::select! {
             result = stream.read(&mut buf) => {
@@ -2294,6 +2299,7 @@ async fn handle_telnet<B: Bbs>(
                     Ok(0) => break,
                     Ok(n) => {
                         last_input = tokio::time::Instant::now();
+                        got_input = true;
                         if bbs.raw_mode() {
                             bbs.write(&buf[..n]);
                         } else {
@@ -2334,7 +2340,7 @@ async fn handle_telnet<B: Bbs>(
                     break;
                 }
             }
-            _ = tokio::time::sleep_until(last_input + IDLE_TIMEOUT) => {
+            _ = tokio::time::sleep_until(last_input + if got_input { IDLE_TIMEOUT } else { PROBE_TIMEOUT }) => {
                 tracing::info!("Idle timeout for session {}", tty);
                 let _ = stream.shutdown().await;
                 break;
@@ -2417,6 +2423,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
     }
 
     let mut last_input = tokio::time::Instant::now();
+    let mut got_input = false;
     loop {
         tokio::select! {
             msg = socket.recv() => {
@@ -2429,6 +2436,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                             _ => continue,
                         };
                         last_input = tokio::time::Instant::now();
+                        got_input = true;
                         if bbs.raw_mode() {
                             bbs.write(&raw);
                         } else {
@@ -2469,7 +2477,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                     break;
                 }
             }
-            _ = tokio::time::sleep_until(last_input + IDLE_TIMEOUT) => {
+            _ = tokio::time::sleep_until(last_input + if got_input { IDLE_TIMEOUT } else { PROBE_TIMEOUT }) => {
                 tracing::info!("Idle timeout for WS session {}", tty);
                 let _ = socket.send(Message::Close(None)).await;
                 break;
