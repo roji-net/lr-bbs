@@ -38,14 +38,23 @@ use tokio::time::timeout;
 /// Poll interval for async events (teleconf messages from other sessions).
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Probe timeout: disconnect sessions that never send any data.
+/// Default time a session may live without sending a single byte.
 /// Health checks (HAProxy/Nomad TCP probes) open connections without
 /// sending data; this prevents them from accumulating as zombie sessions.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Override with BBS_NO_INPUT_TIMEOUT_SECS.
+const DEFAULT_NO_INPUT_TIMEOUT_SECS: u64 = 60;
 
-/// Idle timeout once the user has sent at least one byte: real sessions
-/// get a generous limit so reading long messages doesn't drop them.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Default idle timeout once the user has sent at least one byte: real
+/// sessions get a generous limit so reading long messages doesn't drop
+/// them. Override with BBS_IDLE_TIMEOUT_SECS.
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+
+/// Per-session timeouts shared by the Telnet and WebSocket loops.
+#[derive(Clone, Copy)]
+pub struct SessionTimeouts {
+    no_input: Duration,
+    idle: Duration,
+}
 
 /// Max messages kept in the in-memory ring per channel.
 const RING_SIZE: usize = 200;
@@ -2146,6 +2155,14 @@ struct Cli {
     /// Data directory for persistent storage (teleconf logs, mail, etc.)
     #[arg(long, default_value = "/data", env = "BBS_DATA_DIR")]
     data_dir: String,
+
+    /// Disconnect sessions that never send a single byte after N seconds.
+    #[arg(long, default_value_t = DEFAULT_NO_INPUT_TIMEOUT_SECS, env = "BBS_NO_INPUT_TIMEOUT_SECS")]
+    no_input_timeout_secs: u64,
+
+    /// Disconnect sessions idle for N seconds once the user sent data.
+    #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECS, env = "BBS_IDLE_TIMEOUT_SECS")]
+    idle_timeout_secs: u64,
 }
 
 // ===========================================================================
@@ -2158,12 +2175,21 @@ pub fn main<B: Bbs>() {
     let port = cli.port.unwrap_or(B::DEFAULT_PORT);
     let probe_timeout = Duration::from_secs(cli.probe_timeout_secs);
     let data_dir = PathBuf::from(cli.data_dir);
+    let timeouts = SessionTimeouts {
+        no_input: Duration::from_secs(cli.no_input_timeout_secs),
+        idle: Duration::from_secs(cli.idle_timeout_secs),
+    };
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-    runtime.block_on(async move { run::<B>(port, probe_timeout, data_dir).await });
+    runtime.block_on(async move { run::<B>(port, probe_timeout, data_dir, timeouts).await });
 }
 
-pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) {
+pub async fn run<B: Bbs>(
+    port: u16,
+    probe_timeout: Duration,
+    data_dir: PathBuf,
+    timeouts: SessionTimeouts,
+) {
     // Bind to IPv4 only for maximum compatibility with classic Telnet clients.
     let addr = format!("0.0.0.0:{port}");
     let listener = TcpListener::bind(&addr).await.unwrap();
@@ -2186,6 +2212,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
         users: users.clone(),
         mail: mail.clone(),
         data_dir: data_dir.clone(),
+        timeouts,
     };
 
     let app = Router::new()
@@ -2232,7 +2259,7 @@ pub async fn run<B: Bbs>(port: u16, probe_timeout: Duration, data_dir: PathBuf) 
             if is_http {
                 let _ = tx.send((stream, peer)).await;
             } else {
-                handle_telnet::<B>(stream, reg, tel, cnf, usr, ml, dd).await;
+                handle_telnet::<B>(stream, reg, tel, cnf, usr, ml, dd, timeouts).await;
             }
         });
     }
@@ -2265,6 +2292,7 @@ async fn handle_telnet<B: Bbs>(
     users: UserRegistry,
     mail: MailRegistry,
     data_dir: PathBuf,
+    timeouts: SessionTimeouts,
 ) {
     let tty = registry.register(Protocol::Telnet);
     tracing::info!("New telnet session: {}", tty);
@@ -2340,7 +2368,7 @@ async fn handle_telnet<B: Bbs>(
                     break;
                 }
             }
-            _ = tokio::time::sleep_until(last_input + if got_input { IDLE_TIMEOUT } else { PROBE_TIMEOUT }) => {
+            _ = tokio::time::sleep_until(last_input + if got_input { timeouts.idle } else { timeouts.no_input }) => {
                 tracing::info!("Idle timeout for session {}", tty);
                 let _ = stream.shutdown().await;
                 break;
@@ -2393,6 +2421,7 @@ struct WsState {
     users: UserRegistry,
     mail: MailRegistry,
     data_dir: PathBuf,
+    timeouts: SessionTimeouts,
 }
 
 async fn ws_handler<B: Bbs>(
@@ -2477,7 +2506,7 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
                     break;
                 }
             }
-            _ = tokio::time::sleep_until(last_input + if got_input { IDLE_TIMEOUT } else { PROBE_TIMEOUT }) => {
+            _ = tokio::time::sleep_until(last_input + if got_input { state.timeouts.idle } else { state.timeouts.no_input }) => {
                 tracing::info!("Idle timeout for WS session {}", tty);
                 let _ = socket.send(Message::Close(None)).await;
                 break;
