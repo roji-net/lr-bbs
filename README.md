@@ -54,6 +54,13 @@ The BBS emits `\n` only; the Telnet/WS transport translates to `\r\n` on the wir
 - **UserRegistry** / **MailRegistry** — users and mail
 - **Editor** + **InputMode** — character-mode line editor (echo, password, etc.)
 
+Usernames, conference areas, and teleconf channels are stored as filenames.
+They may contain only ASCII letters, digits, `_`, and `-` (at most 64 bytes).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
 ## Development
 
 ```bash

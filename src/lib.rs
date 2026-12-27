@@ -5,8 +5,8 @@
 // short timeout: HTTP request line → axum (WebSocket + /health + /numbers);
 // timeout or non-HTTP bytes → telnet handler (raw TCP, \n → \r\n on output).
 //
-// The BBS state machine emits \n only; the telnet transport translates
-// \n → \r\n on the wire. WebSocket clients get raw \n.
+// The BBS state machine emits \n only; Telnet and WebSocket transports
+// translate \n → \r\n on the wire, except in raw_mode().
 //
 // Each BBS crate implements the `Bbs` trait and calls `lr_bbs::main::<B>()`.
 //
@@ -58,6 +58,45 @@ pub struct SessionTimeouts {
 
 /// Max messages kept in the in-memory ring per channel.
 const RING_SIZE: usize = 200;
+
+/// Longest username, conference area, or teleconf channel accepted as a file stem.
+const MAX_NAME_LEN: usize = 64;
+
+/// True if `name` can be used as a single path component.
+///
+/// Usernames, conference areas, and teleconf channels become filenames
+/// (`USERS/NAME.usr`, `conf/area.cnf`, `teleconf/channel.log`). Only ASCII
+/// letters, digits, `_`, and `-` are accepted, so a name cannot contain
+/// `/`, `\`, or `..`.
+fn valid_file_stem(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// True if `name` is a safe username for on-disk records.
+pub fn valid_username(name: &str) -> bool {
+    valid_file_stem(name)
+}
+
+/// True if `name` is a safe conference area name for on-disk files.
+pub fn valid_area_name(name: &str) -> bool {
+    valid_file_stem(name)
+}
+
+/// True if `name` is a safe teleconference channel name for the on-disk log.
+pub fn valid_channel_name(name: &str) -> bool {
+    valid_file_stem(name)
+}
+
+fn invalid_name(kind: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("invalid {kind}"),
+    )
+}
 
 // ===========================================================================
 // Telnet IAC constants (RFC 854)
@@ -364,6 +403,9 @@ impl TeleconfRegistry {
         ch.next_seq += 1;
 
         // Best-effort append to file log (for persistence / future P2P sync)
+        if !valid_channel_name(channel) {
+            return;
+        }
         let log_path = self.data_dir.join("teleconf").join(format!("{channel}.log"));
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -502,11 +544,14 @@ impl ConfRegistry {
 
     /// Check if a conference area exists (has a .cnf file).
     pub fn area_exists(&self, area: &str) -> bool {
-        self.cnf_path(area).exists()
+        valid_area_name(area) && self.cnf_path(area).exists()
     }
 
     /// Create a new conference area. Returns Ok if created or already exists.
     pub fn create_area(&self, area: &str) -> std::io::Result<()> {
+        if !valid_area_name(area) {
+            return Err(invalid_name("area name"));
+        }
         let cnf = self.cnf_path(area);
         if !cnf.exists() {
             std::fs::File::create(&cnf)?;
@@ -522,7 +567,9 @@ impl ConfRegistry {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
                     if let Some(base) = name.strip_suffix(".cnf") {
-                        areas.push(base.to_string());
+                        if valid_area_name(base) {
+                            areas.push(base.to_string());
+                        }
                     }
                 }
             }
@@ -533,6 +580,9 @@ impl ConfRegistry {
 
     /// Count total messages in an area (including deleted ones, like CS/1's maxmsg).
     pub fn count_msgs(&self, area: &str) -> u64 {
+        if !valid_area_name(area) {
+            return 0;
+        }
         let idx = self.idx_path(area);
         match std::fs::read_to_string(&idx) {
             Ok(content) => content.lines().filter(|l| !l.is_empty()).count() as u64,
@@ -594,6 +644,9 @@ impl ConfRegistry {
     /// Read the offset for a message number from the index.
     /// Returns None if the message doesn't exist or is deleted (offset -1).
     fn read_offset(&self, area: &str, msgno: u64) -> Option<u64> {
+        if !valid_area_name(area) {
+            return None;
+        }
         let idx = self.idx_path(area);
         let content = std::fs::read_to_string(&idx).ok()?;
         let line = content.lines().nth((msgno - 1) as usize)?;
@@ -607,6 +660,9 @@ impl ConfRegistry {
 
     /// Get a full message by number.
     pub fn get_msg(&self, area: &str, msgno: u64) -> Option<ConfMessage> {
+        if !valid_area_name(area) {
+            return None;
+        }
         let offset = self.read_offset(area, msgno)?;
         let cnf = self.cnf_path(area);
         let mut file = std::fs::File::open(&cnf).ok()?;
@@ -726,6 +782,9 @@ impl ConfRegistry {
 
     /// Delete a message (moderator operation). Marks offset as -1 in index.
     pub fn delete_msg(&self, area: &str, msgno: u64) -> std::io::Result<()> {
+        if !valid_area_name(area) {
+            return Err(invalid_name("area name"));
+        }
         let idx = self.idx_path(area);
         let content = std::fs::read_to_string(&idx)?;
         let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
@@ -769,6 +828,9 @@ impl ConfRegistry {
     /// Needed for CS/2's $m_inclink. Returns the new count, or error
     /// if the message doesn't exist.
     pub fn inc_link(&self, area: &str, msgno: u64) -> std::io::Result<u32> {
+        if !valid_area_name(area) {
+            return Err(invalid_name("area name"));
+        }
         if self.read_offset(area, msgno).is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -794,6 +856,9 @@ impl ConfRegistry {
     /// deleted). Needed for CS/2's $m_declink. Count never goes below 0.
     /// Returns the new count, or error if the message doesn't exist.
     pub fn dec_link(&self, area: &str, msgno: u64) -> std::io::Result<u32> {
+        if !valid_area_name(area) {
+            return Err(invalid_name("area name"));
+        }
         if self.read_offset(area, msgno).is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -821,6 +886,9 @@ impl ConfRegistry {
 
     /// Read all conference state for a user.
     fn load_user_state(&self, user: &str) -> Vec<ConfUserState> {
+        if !valid_username(user) {
+            return Vec::new();
+        }
         let path = self.cinfo_path(user);
         match std::fs::read_to_string(&path) {
             Ok(content) => content
@@ -841,6 +909,9 @@ impl ConfRegistry {
 
     /// Save all conference state for a user.
     fn save_user_state(&self, user: &str, states: &[ConfUserState]) -> std::io::Result<()> {
+        if !valid_username(user) {
+            return Err(invalid_name("username"));
+        }
         let path = self.cinfo_path(user);
         let mut content = String::new();
         for s in states {
@@ -861,6 +932,9 @@ impl ConfRegistry {
 
     /// Set the last message read by a user in a conference area.
     pub fn set_last_read(&self, user: &str, area: &str, msgno: u64) {
+        if !valid_username(user) || !valid_area_name(area) {
+            return;
+        }
         let mut states = self.load_user_state(user);
         if let Some(s) = states.iter_mut().find(|s| s.confname.eq_ignore_ascii_case(area)) {
             s.lastmsg = msgno;
@@ -1003,6 +1077,9 @@ impl UserRegistry {
                     continue;
                 }
                 if let Some(record) = Self::read_record(&path) {
+                    if !valid_username(&record.username) {
+                        continue;
+                    }
                     name_index.insert(record.username.to_uppercase(), record.usernumber);
                     if record.usernumber > max_number {
                         max_number = record.usernumber;
@@ -1088,6 +1165,9 @@ impl UserRegistry {
     /// Create a new user. Returns the assigned usernumber.
     /// Fails if the user already exists.
     pub fn create(&self, username: &str, password: &str) -> std::io::Result<u64> {
+        if !valid_username(username) {
+            return Err(invalid_name("username"));
+        }
         let upper = username.to_uppercase();
         let mut state = self.inner.lock().unwrap();
         if state.name_index.contains_key(&upper) {
@@ -1124,6 +1204,9 @@ impl UserRegistry {
 
     /// Verify a username/password combination.
     pub fn verify(&self, username: &str, password: &str) -> bool {
+        if !valid_username(username) {
+            return false;
+        }
         let upper_user = username.to_uppercase();
         let upper_pass = password.to_uppercase();
         match self.get(username) {
@@ -1148,6 +1231,9 @@ impl UserRegistry {
 
     /// Check if a user exists (case-insensitive).
     pub fn exists(&self, username: &str) -> bool {
+        if !valid_username(username) {
+            return false;
+        }
         let upper = username.to_uppercase();
         let state = self.inner.lock().unwrap();
         let exists = state.name_index.contains_key(&upper);
@@ -1159,6 +1245,9 @@ impl UserRegistry {
 
     /// Get a user record by username (case-insensitive).
     pub fn get(&self, username: &str) -> Option<UserRecord> {
+        if !valid_username(username) {
+            return None;
+        }
         let upper = username.to_uppercase();
         let state = self.inner.lock().unwrap();
         let number = match state.name_index.get(&upper) {
@@ -1194,6 +1283,9 @@ impl UserRegistry {
 
     /// Update a user record (e.g. password change, profile edit).
     pub fn update(&self, rec: &UserRecord) -> std::io::Result<()> {
+        if !valid_username(&rec.username) {
+            return Err(invalid_name("username"));
+        }
         self.write_record(rec)
     }
 
@@ -1252,7 +1344,7 @@ impl UserRegistry {
 
     /// Get a user's profile. Returns default (empty) if not set.
     pub fn get_profile(&self, username: &str) -> Option<UserProfile> {
-        if !self.exists(username) {
+        if !valid_username(username) || !self.exists(username) {
             return None;
         }
         let path = self.profile_path(username);
@@ -1289,6 +1381,9 @@ impl UserRegistry {
 
     /// Save a user's profile.
     pub fn set_profile(&self, username: &str, prof: &UserProfile) -> std::io::Result<()> {
+        if !valid_username(username) {
+            return Err(invalid_name("username"));
+        }
         let path = self.profile_path(username);
         let mut content = String::new();
         content.push_str(&format!("nombre={}\n", prof.nombre));
@@ -1303,7 +1398,7 @@ impl UserRegistry {
 
     /// Check if a user has a profile set.
     pub fn has_profile(&self, username: &str) -> bool {
-        self.profile_path(username).exists()
+        valid_username(username) && self.profile_path(username).exists()
     }
 }
 
@@ -1390,6 +1485,9 @@ impl MailRegistry {
                     continue;
                 }
                 if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                    if !valid_username(name) {
+                        continue;
+                    }
                     if let Ok(content) = std::fs::read_to_string(&path) {
                         if let Ok(n) = content.trim().parse::<u64>() {
                             seq_cache.insert(name.to_uppercase(), n + 1);
@@ -1457,6 +1555,12 @@ impl MailRegistry {
         isforward: bool,
         isreply: bool,
     ) -> std::io::Result<u64> {
+        if !valid_username(from) {
+            return Err(invalid_name("username"));
+        }
+        if !valid_username(to) {
+            return Err(invalid_name("username"));
+        }
         let upper_to = to.to_uppercase();
         let msgno = self.next_msgno(&upper_to);
 
@@ -1491,6 +1595,9 @@ impl MailRegistry {
 
     /// List all mail headers for a user.
     pub fn list_headers(&self, username: &str) -> Vec<MailHeader> {
+        if !valid_username(username) {
+            return Vec::new();
+        }
         let path = self.mailbox_path(username);
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
@@ -1564,6 +1671,9 @@ impl MailRegistry {
 
     /// Read a specific mail message by number.
     pub fn get_msg(&self, username: &str, msgno: u64) -> Option<MailMessage> {
+        if !valid_username(username) {
+            return None;
+        }
         let path = self.mailbox_path(username);
         let content = std::fs::read_to_string(&path).ok()?;
         let mut in_target = false;
@@ -1642,6 +1752,9 @@ impl MailRegistry {
 
     /// Delete a mail message by number (rewrites mailbox without it).
     pub fn delete_msg(&self, username: &str, msgno: u64) -> std::io::Result<()> {
+        if !valid_username(username) {
+            return Err(invalid_name("username"));
+        }
         let path = self.mailbox_path(username);
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         let mut output = String::new();
@@ -1669,7 +1782,7 @@ impl MailRegistry {
 
     /// Check if user has any mail.
     pub fn has_mail(&self, username: &str) -> bool {
-        self.mailbox_path(username).exists()
+        valid_username(username) && self.mailbox_path(username).exists()
     }
 }
 
