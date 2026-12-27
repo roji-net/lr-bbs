@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Base transport for lr-dos BBS servers: WebSocket + Telnet on one TCP port."
 license = "MIT"
+authors = ["Luar Roji <cyberplant@gmail.com>"]
+repository = "https://github.com/roji-net/lr-bbs"
+readme = "README.md"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }

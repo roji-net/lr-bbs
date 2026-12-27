@@ -1,4 +1,4 @@
-use lr_bbs::{UserRegistry, CAT_SYSOP};
+use lr_bbs::{CAT_SYSOP, UserRegistry};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
