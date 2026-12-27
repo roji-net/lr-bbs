@@ -92,10 +92,7 @@ pub fn valid_channel_name(name: &str) -> bool {
 }
 
 fn invalid_name(kind: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        format!("invalid {kind}"),
-    )
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid {kind}"))
 }
 
 // ===========================================================================
@@ -116,8 +113,8 @@ const SGA: u8 = 0x03;
 fn telnet_iac_negotiation() -> &'static [u8] {
     &[
         IAC, WILL, ECHO_OPT, // Server will echo
-        IAC, WILL, SGA,      // Server will suppress go-ahead
-        IAC, DO, SGA,        // Client should suppress go-ahead
+        IAC, WILL, SGA, // Server will suppress go-ahead
+        IAC, DO, SGA, // Client should suppress go-ahead
     ]
 }
 
@@ -406,7 +403,10 @@ impl TeleconfRegistry {
         if !valid_channel_name(channel) {
             return;
         }
-        let log_path = self.data_dir.join("teleconf").join(format!("{channel}.log"));
+        let log_path = self
+            .data_dir
+            .join("teleconf")
+            .join(format!("{channel}.log"));
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -610,9 +610,7 @@ impl ConfRegistry {
         // Append message text to .cnf
         let cnf = self.cnf_path(area);
         let offset = std::fs::metadata(&cnf).map(|m| m.len()).unwrap_or(0);
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&cnf)?;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&cnf)?;
         let msgno = self.count_msgs(area) + 1;
 
         writeln!(file, "Msg:    {}", msgno)?;
@@ -629,9 +627,7 @@ impl ConfRegistry {
 
         // Append offset to .idx
         let idx = self.idx_path(area);
-        let mut idx_file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&idx)?;
+        let mut idx_file = std::fs::OpenOptions::new().append(true).open(&idx)?;
         writeln!(idx_file, "{}", offset)?;
 
         // Update cache
@@ -936,7 +932,10 @@ impl ConfRegistry {
             return;
         }
         let mut states = self.load_user_state(user);
-        if let Some(s) = states.iter_mut().find(|s| s.confname.eq_ignore_ascii_case(area)) {
+        if let Some(s) = states
+            .iter_mut()
+            .find(|s| s.confname.eq_ignore_ascii_case(area))
+        {
             s.lastmsg = msgno;
         } else {
             states.push(ConfUserState {
@@ -1088,7 +1087,11 @@ impl UserRegistry {
                 }
             }
         }
-        tracing::info!("UserRegistry: loaded {} user(s) from {}", count, users_dir.display());
+        tracing::info!(
+            "UserRegistry: loaded {} user(s) from {}",
+            count,
+            users_dir.display()
+        );
 
         Self {
             inner: Arc::new(Mutex::new(UserState {
@@ -1104,7 +1107,8 @@ impl UserRegistry {
     }
 
     fn user_path(&self, username: &str) -> PathBuf {
-        self.users_dir().join(format!("{}.usr", username.to_uppercase()))
+        self.users_dir()
+            .join(format!("{}.usr", username.to_uppercase()))
     }
 
     fn read_record(path: &PathBuf) -> Option<UserRecord> {
@@ -1151,10 +1155,22 @@ impl UserRegistry {
         content.push_str(&format!("categoria={}\n", rec.categoria));
         content.push_str(&format!("last_login={}\n", rec.last_login));
         content.push_str(&format!("login_count={}\n", rec.login_count));
-        content.push_str(&format!("masculino={}\n", if rec.masculino { 1 } else { 0 }));
-        content.push_str(&format!("show_in_list={}\n", if rec.show_in_list { 1 } else { 0 }));
-        content.push_str(&format!("show_in_who={}\n", if rec.show_in_who { 1 } else { 0 }));
-        content.push_str(&format!("receive_mail={}\n", if rec.receive_mail { 1 } else { 0 }));
+        content.push_str(&format!(
+            "masculino={}\n",
+            if rec.masculino { 1 } else { 0 }
+        ));
+        content.push_str(&format!(
+            "show_in_list={}\n",
+            if rec.show_in_list { 1 } else { 0 }
+        ));
+        content.push_str(&format!(
+            "show_in_who={}\n",
+            if rec.show_in_who { 1 } else { 0 }
+        ));
+        content.push_str(&format!(
+            "receive_mail={}\n",
+            if rec.receive_mail { 1 } else { 0 }
+        ));
         content.push_str(&format!("login_cmd={}\n", rec.login_cmd));
         content.push_str(&format!("fromseq={}\n", rec.fromseq));
         content.push_str(&format!("folder1seq={}\n", rec.folder1seq));
@@ -1262,7 +1278,12 @@ impl UserRegistry {
         match Self::read_record(&path) {
             Some(rec) => Some(rec),
             None => {
-                tracing::warn!("get: user '{}' found in index (#{}) but file unreadable: {}", upper, number, path.display());
+                tracing::warn!(
+                    "get: user '{}' found in index (#{}) but file unreadable: {}",
+                    upper,
+                    number,
+                    path.display()
+                );
                 None
             }
         }
@@ -1291,9 +1312,9 @@ impl UserRegistry {
 
     /// Change a user's password.
     pub fn set_password(&self, username: &str, password: &str) -> std::io::Result<()> {
-        let mut rec = self.get(username).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "user not found")
-        })?;
+        let mut rec = self
+            .get(username)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "user not found"))?;
         rec.password = password.to_uppercase();
         self.update(&rec)
     }
@@ -1339,7 +1360,8 @@ impl UserRegistry {
     // -- Profile --
 
     fn profile_path(&self, username: &str) -> PathBuf {
-        self.users_dir().join(format!("{}.per", username.to_uppercase()))
+        self.users_dir()
+            .join(format!("{}.per", username.to_uppercase()))
     }
 
     /// Get a user's profile. Returns default (empty) if not set.
@@ -1508,11 +1530,13 @@ impl MailRegistry {
     }
 
     fn mailbox_path(&self, username: &str) -> PathBuf {
-        self.mail_dir().join(format!("{}.mai", username.to_uppercase()))
+        self.mail_dir()
+            .join(format!("{}.mai", username.to_uppercase()))
     }
 
     fn seq_path(&self, username: &str) -> PathBuf {
-        self.mail_dir().join(format!("{}.seq", username.to_uppercase()))
+        self.mail_dir()
+            .join(format!("{}.seq", username.to_uppercase()))
     }
 
     /// Get the next message number for a user's mailbox.
@@ -1531,9 +1555,7 @@ impl MailRegistry {
     /// Returns the message number assigned, or error if recipient doesn't exist.
     /// This is the simple (CS/1-compatible) form: body is inline, folder=1.
     pub fn send(&self, from: &str, to: &str, subject: &str, body: &str) -> std::io::Result<u64> {
-        self.send_full(
-            from, to, subject, body, 1, 0, 0, false, false, false, false,
-        )
+        self.send_full(from, to, subject, body, 1, 0, 0, false, false, false, false)
     }
 
     /// Send mail with all CS/2 fields. The body is stored inline unless
@@ -1807,9 +1829,7 @@ impl InputMode {
     fn allows(self, b: u8) -> bool {
         match self {
             InputMode::Normal | InputMode::Password => (0x20..=0x7E).contains(&b),
-            InputMode::Username => {
-                b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-            }
+            InputMode::Username => b.is_ascii_alphanumeric() || b == b'-' || b == b'_',
         }
     }
 
@@ -1881,7 +1901,11 @@ impl Editor {
     /// terminal if needed (e.g., as part of a prompt).
     pub fn set_text(&mut self, text: &[u8]) {
         self.buf.clear();
-        let limit = if self.max_len > 0 { self.max_len } else { text.len() };
+        let limit = if self.max_len > 0 {
+            self.max_len
+        } else {
+            text.len()
+        };
         self.buf.extend_from_slice(&text[..text.len().min(limit)]);
         self.cursor = self.buf.len();
         self.esc.clear();
@@ -2029,7 +2053,12 @@ impl Editor {
                     b'F' => self.move_cursor_end(out),
                     b'~' => {
                         // Numeric parameter selects the key.
-                        let n: u32 = param_str.split(';').next().unwrap_or("").parse().unwrap_or(0);
+                        let n: u32 = param_str
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .parse()
+                            .unwrap_or(0);
                         match n {
                             1 | 7 => self.move_cursor_home(out),
                             4 | 8 => self.move_cursor_end(out),
@@ -2250,7 +2279,9 @@ pub trait Bbs: Send + 'static {
     /// When true, the transport passes bytes through without text processing
     /// (no IAC stripping, no normalization, no CRLF conversion).
     /// For WebSocket, binary frames are used.
-    fn raw_mode(&self) -> bool { false }
+    fn raw_mode(&self) -> bool {
+        false
+    }
 }
 
 // ===========================================================================
@@ -2561,7 +2592,9 @@ async fn handle_ws_session<B: Bbs>(mut socket: WebSocket, state: WsState) {
 
     let banner = bbs.read();
     if !banner.is_empty() {
-        let _ = socket.send(Message::Binary(Bytes::from(lf_to_crlf(&banner)))).await;
+        let _ = socket
+            .send(Message::Binary(Bytes::from(lf_to_crlf(&banner))))
+            .await;
     }
 
     let mut last_input = tokio::time::Instant::now();

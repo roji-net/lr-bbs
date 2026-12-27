@@ -64,6 +64,7 @@ MIT. See [LICENSE](LICENSE).
 ## Development
 
 ```bash
+cargo fmt --check
 cargo test
 cargo build --release
 ```

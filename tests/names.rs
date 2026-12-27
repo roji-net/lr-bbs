@@ -1,4 +1,6 @@
-use lr_bbs::{valid_area_name, valid_channel_name, valid_username, ConfRegistry, MailRegistry, UserRegistry};
+use lr_bbs::{
+    ConfRegistry, MailRegistry, UserRegistry, valid_area_name, valid_channel_name, valid_username,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,7 +25,9 @@ fn accepts_plain_names() {
 
 #[test]
 fn rejects_path_and_empty_names() {
-    for name in ["", ".", "..", "../x", "a/b", "a\\b", "a b", "nombre!", "a.b"] {
+    for name in [
+        "", ".", "..", "../x", "a/b", "a\\b", "a b", "nombre!", "a.b",
+    ] {
         assert!(!valid_username(name), "{name}");
         assert!(!valid_area_name(name), "{name}");
         assert!(!valid_channel_name(name), "{name}");
